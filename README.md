@@ -11,6 +11,7 @@
 ![UI](https://img.shields.io/badge/UI-Jetpack%20Compose%20%2B%20M3-4285F4)
 ![Player](https://img.shields.io/badge/Player-AndroidX%20Media3-00ACC1)
 ![Version](https://img.shields.io/badge/Version-0.2.0-E11D48)
+![License](https://img.shields.io/badge/License-GPL--3.0-blue)
 
 </div>
 
@@ -131,3 +132,9 @@
 2. 项目中涉及的所有第三方公开接口、RSS 源与用户自行导入的规则，其内容版权均归原权利人及对应平台所有。本软件仅在客户端本地解析公开流进行个人播放，不鼓励、不支持任何绕过付费墙或侵犯版权的行为。
 3. 严禁将本项目用于任何商业用途或违反当地法律法规的场景。如因不当使用引发任何版权或平台纠纷，由使用者自行承担全部责任。
 4. 若你喜爱某位音乐人的作品，请通过正规渠道支持正版音乐。
+
+---
+
+## 开源协议
+
+本项目基于 [GNU General Public License v3.0](LICENSE) 协议开源。
