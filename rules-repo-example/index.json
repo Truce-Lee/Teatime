@@ -1,0 +1,33 @@
+{
+  "name": "Teatime 示例公共规则仓库",
+  "description": "兼容 Kazumi 思路的公共规则仓库索引格式示例：可托管在 GitHub Raw，将此文件 Raw URL 添加至 App「公共规则仓库」即可一键浏览与安装。",
+  "rules": [
+    {
+      "id": "demo_rss_npr_music",
+      "name": "公开 RSS 音乐播客示例",
+      "version": "1.0.0",
+      "author": "Teatime",
+      "type": "rss",
+      "description": "演示通过 RSS 2.0 XML 直接订阅公开音频节目",
+      "rule": {
+        "id": "demo_rss_npr_music",
+        "name": "All Songs Considered (NPR)",
+        "type": "rss",
+        "version": "1.0.0",
+        "author": "Teatime",
+        "description": "NPR 公开音乐推荐播客（RSS 音频源示例）",
+        "baseUrl": "https://feeds.npr.org/510019/podcast.xml",
+        "searchUrlTemplate": "https://feeds.npr.org/510019/podcast.xml"
+      }
+    },
+    {
+      "id": "demo_html_template",
+      "name": "网页 HTML 音频规则模板",
+      "version": "1.0.0",
+      "author": "Teatime",
+      "type": "html",
+      "description": "演示独立 ruleUrl 外链加载（也可像上一条那样直接内嵌 rule 对象）",
+      "ruleUrl": "rules/sample-html.json"
+    }
+  ]
+}

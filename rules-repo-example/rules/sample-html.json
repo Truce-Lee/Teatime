@@ -1,0 +1,16 @@
+{
+  "id": "demo_html_template",
+  "name": "网页 HTML 音频规则模板",
+  "type": "html",
+  "version": "1.0.0",
+  "author": "Teatime",
+  "description": "基于 Jsoup CSS 选择器的声明式网页音频规则模板",
+  "baseUrl": "https://example.com",
+  "searchUrlTemplate": "https://example.com/search?q=@keyword&page=@page",
+  "listSelector": ".track-list .item",
+  "titleSelector": ".title",
+  "artistSelector": ".artist",
+  "linkSelector": "a",
+  "coverSelector": "img",
+  "audioUrlSelector": "audio source[src], audio[src]"
+}
