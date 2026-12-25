@@ -10,7 +10,7 @@
 ![Language](https://img.shields.io/badge/Kotlin-2.3.0-7F52FF?logo=kotlin&logoColor=white)
 ![UI](https://img.shields.io/badge/UI-Jetpack%20Compose%20%2B%20M3-4285F4)
 ![Player](https://img.shields.io/badge/Player-AndroidX%20Media3-00ACC1)
-![Version](https://img.shields.io/badge/Version-0.2.0-E11D48)
+![Version](https://img.shields.io/badge/Version-0.2.1-E11D48)
 ![License](https://img.shields.io/badge/License-GPL--3.0-blue)
 
 </div>

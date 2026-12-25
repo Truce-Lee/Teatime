@@ -26,6 +26,7 @@ data class UserPreferences(
     val ruleRepoUrls: List<String> = emptyList(),
     val streamCacheLimitMb: Int = 300,
     val biliCookie: String = "",
+    val autoPlayNextChapter: Boolean = true,
 )
 
 class AppPreferences(private val context: Context) {
@@ -40,6 +41,7 @@ class AppPreferences(private val context: Context) {
         val RULE_REPO_URLS = stringPreferencesKey("rule_repo_urls_json")
         val STREAM_CACHE_LIMIT_MB = intPreferencesKey("stream_cache_limit_mb")
         val BILI_COOKIE = stringPreferencesKey("bili_custom_cookie")
+        val AUTO_PLAY_NEXT_CHAPTER = booleanPreferencesKey("auto_play_next_chapter")
     }
 
     val preferences: Flow<UserPreferences> = context.teatimeDataStore.data.map { prefs ->
@@ -69,6 +71,7 @@ class AppPreferences(private val context: Context) {
             ruleRepoUrls = repoUrls,
             streamCacheLimitMb = prefs[Keys.STREAM_CACHE_LIMIT_MB] ?: 300,
             biliCookie = prefs[Keys.BILI_COOKIE].orEmpty(),
+            autoPlayNextChapter = prefs[Keys.AUTO_PLAY_NEXT_CHAPTER] ?: true,
         )
     }
 
@@ -141,5 +144,9 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setBiliCookie(rawCookie: String) {
         context.teatimeDataStore.edit { it[Keys.BILI_COOKIE] = rawCookie.trim() }
+    }
+
+    suspend fun setAutoPlayNextChapter(enabled: Boolean) {
+        context.teatimeDataStore.edit { it[Keys.AUTO_PLAY_NEXT_CHAPTER] = enabled }
     }
 }

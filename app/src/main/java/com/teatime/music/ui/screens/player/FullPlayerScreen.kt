@@ -42,6 +42,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -95,7 +96,11 @@ fun FullPlayerScreen(
     onSeekTo: (Long) -> Unit,
     onCycleRepeatMode: () -> Unit,
     onOpenQueue: () -> Unit,
-    onSelectChapter: (Track, List<Track>) -> Unit,
+    onSelectChapter: (Track) -> Unit,
+    onSetChaptersAsQueue: (Track, List<Track>) -> Unit,
+    onPreviousChapter: () -> Unit,
+    onNextChapter: () -> Unit,
+    onToggleAutoPlayNextChapter: (Boolean) -> Unit,
     onAddCurrentToPlaylist: (Track) -> Unit,
     onFindAlternatives: (Track) -> Unit,
     onSetSpeed: (Float) -> Unit,
@@ -175,35 +180,16 @@ fun FullPlayerScreen(
                     Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "收起", tint = onImmersive)
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    Surface(
+                        color = Color.White.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(12.dp),
                     ) {
-                        Surface(
-                            color = Color.White.copy(alpha = 0.12f),
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Text(
-                                text = sourceName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = onImmersive,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
-                        }
-                        if (playbackState.currentTrackChapters.size > 1) {
-                            Surface(
-                                color = Color(0xFFFB7185).copy(alpha = 0.28f),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.clickable { showChaptersSheet = true },
-                            ) {
-                                Text(
-                                    text = "分P/合集 (${playbackState.currentTrackChapters.size})",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFFFFE4E6),
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                )
-                            }
-                        }
+                        Text(
+                            text = sourceName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = onImmersive,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
                     }
                     playbackState.sleepTimerRemainingSec?.let { remain ->
                         Spacer(modifier = Modifier.height(2.dp))
@@ -248,6 +234,57 @@ fun FullPlayerScreen(
                         onRetryLyrics = onRetryLyrics,
                         onSwitchToCover = { showLyrics = false },
                     )
+                }
+            }
+
+            // 多分 P / 视频合集专属快捷栏：与主队列“上一首/下一首”清晰分离，互不破坏歌单
+            if (playbackState.currentTrackChapters.size > 1) {
+                val chapters = playbackState.currentTrackChapters
+                val curIdx = playbackState.currentChapterIndex.coerceIn(0, chapters.lastIndex)
+                val hasPrevP = curIdx > 0
+                val hasNextP = curIdx < chapters.lastIndex
+                Surface(
+                    color = Color.White.copy(alpha = 0.10f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        TextButton(
+                            onClick = onPreviousChapter,
+                            enabled = hasPrevP,
+                        ) {
+                            Text(
+                                text = "‹ 上一P",
+                                color = if (hasPrevP) onImmersive else onImmersiveSubtle.copy(alpha = 0.35f),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        TextButton(onClick = { showChaptersSheet = true }) {
+                            Text(
+                                text = "P${curIdx + 1} / ${chapters.size} · 选集",
+                                color = Color(0xFFFFE4E6),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        TextButton(
+                            onClick = onNextChapter,
+                            enabled = hasNextP,
+                        ) {
+                            Text(
+                                text = "下一P ›",
+                                color = if (hasNextP) onImmersive else onImmersiveSubtle.copy(alpha = 0.35f),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -479,22 +516,58 @@ fun FullPlayerScreen(
 
     if (showChaptersSheet && playbackState.currentTrackChapters.size > 1) {
         val chapters = playbackState.currentTrackChapters
+        val curIdx = playbackState.currentChapterIndex
         ModalBottomSheet(onDismissRequest = { showChaptersSheet = false }) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = "分 P / 合集选集 (${chapters.size})",
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "分 P / 合集选集 (${chapters.size})",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    TextButton(
+                        onClick = {
+                            val target = chapters.getOrElse(curIdx) { chapters.first() }
+                            onSetChaptersAsQueue(target, chapters)
+                            showChaptersSheet = false
+                        },
+                    ) {
+                        Text("全部设为队列")
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("播完自动连播下一 P", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "关闭后，当前 P 播完将直接切到歌单下一首",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = playbackState.autoPlayNextChapter,
+                        onCheckedChange = onToggleAutoPlayNextChapter,
+                    )
+                }
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(380.dp),
+                        .height(360.dp),
                     contentPadding = PaddingValues(bottom = 24.dp),
                 ) {
-                    itemsIndexed(chapters) { _, chapter ->
-                        val isCurrent = chapter.uid == track.uid ||
-                            (track.extras["cid"] != null && chapter.extras["cid"] == track.extras["cid"])
+                    itemsIndexed(chapters) { idx, chapter ->
+                        val isCurrent = idx == curIdx || chapter.uid == track.uid
                         ListItem(
                             headlineContent = {
                                 Text(
@@ -511,7 +584,7 @@ fun FullPlayerScreen(
                                 )
                             },
                             modifier = Modifier.clickable {
-                                onSelectChapter(chapter, chapters)
+                                onSelectChapter(chapter)
                                 showChaptersSheet = false
                             },
                         )

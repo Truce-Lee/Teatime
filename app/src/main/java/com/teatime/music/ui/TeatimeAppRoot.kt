@@ -498,8 +498,17 @@ fun TeatimeAppRoot(container: AppContainer) {
                         onSeekTo = { container.playerController.seekTo(it) },
                         onCycleRepeatMode = { container.playerController.cycleRepeatMode() },
                         onOpenQueue = { showQueueSheet = true },
-                        onSelectChapter = { chapter, chapters ->
+                        onSelectChapter = { chapter ->
+                            container.playerController.playChapter(chapter)
+                        },
+                        onSetChaptersAsQueue = { chapter, chapters ->
                             container.playerController.playTrack(chapter, chapters)
+                            scope.launch { snackbarHostState.showSnackbar("已将全部 ${chapters.size} 个分 P 设为播放队列") }
+                        },
+                        onPreviousChapter = { container.playerController.skipPreviousChapter() },
+                        onNextChapter = { container.playerController.skipNextChapter() },
+                        onToggleAutoPlayNextChapter = { enabled ->
+                            container.playerController.setAutoPlayNextChapter(enabled)
                         },
                         onAddCurrentToPlaylist = { target -> actionTrack = target },
                         onFindAlternatives = { target ->

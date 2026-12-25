@@ -50,6 +50,8 @@ data class PlaybackUiState(
     val isLoadingLyrics: Boolean = false,
     val lyricOffsetMs: Long = 0L,
     val currentTrackChapters: List<Track> = emptyList(),
+    val currentChapterIndex: Int = -1,
+    val autoPlayNextChapter: Boolean = true,
     val errorMessage: String? = null,
 )
 
@@ -77,7 +79,12 @@ class PlayerController(
         connectService()
         scope.launch {
             val prefs = appPreferences.preferences.first()
-            _state.update { it.copy(repeatMode = prefs.repeatMode) }
+            _state.update {
+                it.copy(
+                    repeatMode = prefs.repeatMode,
+                    autoPlayNextChapter = prefs.autoPlayNextChapter,
+                )
+            }
         }
     }
 
@@ -168,11 +175,61 @@ class PlayerController(
                     isLoadingLyrics = true,
                     lyricOffsetMs = 0L,
                     currentTrackChapters = emptyList(),
+                    currentChapterIndex = -1,
                 )
             }
 
-            playInternal(resolvedTrack)
+            playInternal(resolvedTrack, refreshChapters = true)
         }
+    }
+
+    /**
+     * 在当前视频的分 P / 合集之间独立切换，不破坏原本的歌单主播放队列。
+     */
+    fun playChapter(chapter: Track) {
+        val chapters = _state.value.currentTrackChapters
+        val idx = chapters.indexOfFirst { it.uid == chapter.uid }
+        playJob?.cancel()
+        playJob = scope.launch {
+            val resolvedChapter = libraryRepository.getSavedTrackOrOriginal(chapter)
+            _state.update {
+                it.copy(
+                    currentTrack = resolvedChapter,
+                    currentChapterIndex = if (idx >= 0) idx else it.currentChapterIndex,
+                    isBuffering = true,
+                    errorMessage = null,
+                    lyrics = emptyList(),
+                    isLoadingLyrics = true,
+                    lyricOffsetMs = 0L,
+                )
+            }
+            playInternal(resolvedChapter, refreshChapters = false)
+        }
+    }
+
+    fun skipNextChapter(): Boolean {
+        val current = _state.value
+        val chapters = current.currentTrackChapters
+        if (chapters.size <= 1) return false
+        val nextIdx = current.currentChapterIndex + 1
+        if (nextIdx !in chapters.indices) return false
+        playChapter(chapters[nextIdx])
+        return true
+    }
+
+    fun skipPreviousChapter(): Boolean {
+        val current = _state.value
+        val chapters = current.currentTrackChapters
+        if (chapters.size <= 1) return false
+        val prevIdx = current.currentChapterIndex - 1
+        if (prevIdx !in chapters.indices) return false
+        playChapter(chapters[prevIdx])
+        return true
+    }
+
+    fun setAutoPlayNextChapter(enabled: Boolean) {
+        _state.update { it.copy(autoPlayNextChapter = enabled) }
+        scope.launch { appPreferences.setAutoPlayNextChapter(enabled) }
     }
 
     fun playNextInQueue(track: Track) {
@@ -214,11 +271,12 @@ class PlayerController(
                 lyrics = emptyList(),
                 isLoadingLyrics = false,
                 currentTrackChapters = emptyList(),
+                currentChapterIndex = -1,
             )
         }
     }
 
-    private suspend fun playInternal(track: Track) {
+    private suspend fun playInternal(track: Track, refreshChapters: Boolean = true) {
         // 1. 优先检查是否已有本地离线下载文件（断网零流量秒播）
         val offlineFile = track.localFilePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
         val actualTrack: Track
@@ -304,7 +362,9 @@ class PlayerController(
 
         libraryRepository.recordPlayed(actualTrack)
         fetchLyricsFor(actualTrack)
-        fetchChaptersFor(actualTrack)
+        if (refreshChapters) {
+            fetchChaptersFor(actualTrack)
+        }
     }
 
     private fun fetchChaptersFor(track: Track) {
@@ -314,7 +374,17 @@ class PlayerController(
                 sourceRegistry.getSource(track.sourceId)?.getTrackChapters(track).orEmpty()
             }.getOrDefault(emptyList())
             if (_state.value.currentTrack?.uid == track.uid && chapters.size > 1) {
-                _state.update { it.copy(currentTrackChapters = chapters) }
+                val trackCid = track.extras["cid"] ?: track.trackId.substringAfter('#', "").ifBlank { null }
+                val matchedIdx = chapters.indexOfFirst { ch ->
+                    ch.uid == track.uid ||
+                        (trackCid != null && ch.extras["cid"] == trackCid)
+                }.let { if (it >= 0) it else 0 }
+                _state.update {
+                    it.copy(
+                        currentTrackChapters = chapters,
+                        currentChapterIndex = matchedIdx,
+                    )
+                }
             }
         }
     }
@@ -375,6 +445,13 @@ class PlayerController(
     fun skipNext() {
         val current = _state.value
         if (current.queue.isEmpty()) return
+        // 若主队列只有当前这一条多分 P 视频，按“下一首”（含灵动岛/耳机）时自动切下一 P，避免无反应
+        if (current.queue.size <= 1 && current.currentTrackChapters.size > 1) {
+            if (!skipNextChapter()) {
+                playChapter(current.currentTrackChapters.first())
+            }
+            return
+        }
         val nextIndex = when (current.repeatMode) {
             PlayRepeatMode.SHUFFLE -> {
                 if (current.queue.size > 1) {
@@ -395,6 +472,12 @@ class PlayerController(
             seekTo(0L)
             return
         }
+        if (current.queue.size <= 1 && current.currentTrackChapters.size > 1) {
+            if (!skipPreviousChapter()) {
+                playChapter(current.currentTrackChapters.last())
+            }
+            return
+        }
         val prevIndex = if (current.currentIndex <= 0) current.queue.lastIndex else current.currentIndex - 1
         playTrack(current.queue[prevIndex], current.queue)
     }
@@ -407,7 +490,13 @@ class PlayerController(
                 seekTo(0L)
                 mediaController?.play()
             }
-            PlayRepeatMode.LIST_LOOP, PlayRepeatMode.SHUFFLE -> skipNext()
+            PlayRepeatMode.LIST_LOOP, PlayRepeatMode.SHUFFLE -> {
+                // 开启“自动连播下一 P”时优先顺播下一 P，全部分 P 播完后自然跳到队列下一首
+                if (current.autoPlayNextChapter && skipNextChapter()) {
+                    return
+                }
+                skipNext()
+            }
         }
     }
 
