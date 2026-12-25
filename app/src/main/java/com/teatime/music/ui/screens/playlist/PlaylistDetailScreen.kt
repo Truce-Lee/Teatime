@@ -354,7 +354,7 @@ fun AddTracksToPlaylistSheet(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("搜歌名、歌手或 BV 号（如 Sony Music）...") },
+                    placeholder = { Text("搜歌名、歌手、电台或外部插件内容...") },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     trailingIcon = {
                         TextButton(onClick = { doSearch() }) { Text("搜索") }
@@ -492,11 +492,12 @@ fun AddTracksToPlaylistSheet(
                                 )
                             }
                             Spacer(modifier = Modifier.width(4.dp))
-                            if (activeTab == PickerTab.SEARCH && expandedChapters == null && track.sourceId == "bili_public") {
+                            val trackSupportsChapters = sourceRegistry.getSource(track.sourceId)?.supportsChapters == true
+                            if (activeTab == PickerTab.SEARCH && expandedChapters == null && trackSupportsChapters) {
                                 IconButton(onClick = { expandChaptersFor(track) }) {
                                     Icon(
                                         imageVector = TeatimeIcons.FormatListBulleted,
-                                        contentDescription = "展开分 P / 合集",
+                                        contentDescription = "展开章节 / 合集",
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(20.dp),
                                     )

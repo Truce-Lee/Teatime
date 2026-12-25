@@ -308,4 +308,13 @@ object TeatimeIcons {
             moveTo(12f, 20f); horizontalLineTo(12.01f)
         }
     }
+
+    val Key: ImageVector by lazy {
+        icon("Key", fill = false) {
+            moveTo(7.5f, 15.5f); arcTo(4f, 4f, 0f, true, true, 7.51f, 15.5f)
+            moveTo(10.5f, 11.5f); lineTo(20f, 11.5f)
+            moveTo(17f, 11.5f); verticalLineTo(15f)
+            moveTo(20f, 11.5f); verticalLineTo(14.5f)
+        }
+    }
 }

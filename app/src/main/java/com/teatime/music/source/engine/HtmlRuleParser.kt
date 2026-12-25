@@ -14,9 +14,10 @@ import org.jsoup.parser.Parser
 import java.net.URLEncoder
 
 /**
- * 声明式外部音源规则（类 Kazumi JSON 规则思想）
+ * 声明式外部音源规则与脚本插件载体（类 Kazumi 壳与源分离架构）
  *
- * 支持两种模式：
+ * 支持三种模式：
+ * - type = "js"  ：QuickJS 沙箱脚本插件（功能最完整，支持异步 HTTP、加签、分页、多章节/合集与歌词）
  * - type = "html"：通过 CSS 选择器（Jsoup）解析公开网页中的歌曲列表与音频直链
  * - type = "rss" ：解析标准播客 / 音乐电台 RSS 2.0 XML（自动读取 <enclosure> 音频直链）
  */
@@ -24,10 +25,12 @@ import java.net.URLEncoder
 data class SourceRule(
     val id: String,
     val name: String,
-    val type: String = "html", // "html" | "rss"
+    val type: String = "html", // "js" | "html" | "rss"
     val version: String = "1.0.0",
     val author: String = "Community",
     val description: String = "自定义规则源",
+    val supportsChapters: Boolean = false,
+    val script: String = "", // type = "js" 时保存完整 JS 插件源码
     val baseUrl: String = "",
     val searchUrlTemplate: String = "", // html 模式用 @keyword / @page；rss 模式填 RSS Feed URL
     val listSelector: String = "",
@@ -43,11 +46,29 @@ data class SourceRule(
         const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
     }
+
+    fun toMusicSource(
+        okHttpClient: OkHttpClient,
+        customHeadersProvider: () -> Map<String, String> = { emptyMap() },
+    ): MusicSource = if (type.equals("js", ignoreCase = true)) {
+        QuickJsMusicSource(
+            rule = this,
+            baseHttpClient = okHttpClient,
+            customHeadersProvider = customHeadersProvider,
+        )
+    } else {
+        RuleBasedMusicSource(
+            rule = this,
+            okHttpClient = okHttpClient,
+            customHeadersProvider = customHeadersProvider,
+        )
+    }
 }
 
 class RuleBasedMusicSource(
     val rule: SourceRule,
     private val okHttpClient: OkHttpClient,
+    private val customHeadersProvider: () -> Map<String, String> = { emptyMap() },
 ) : MusicSource {
 
     override val id: String = rule.id
@@ -202,6 +223,9 @@ class RuleBasedMusicSource(
             put("Referer", rule.referer)
         } else if (rule.baseUrl.isNotBlank()) {
             put("Referer", rule.baseUrl)
+        }
+        customHeadersProvider().forEach { (k, v) ->
+            if (v.isNotBlank()) put(k, v)
         }
     }
 

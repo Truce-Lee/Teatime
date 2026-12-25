@@ -25,7 +25,7 @@ data class UserPreferences(
     val disabledSourceIds: Set<String> = emptySet(),
     val ruleRepoUrls: List<String> = emptyList(),
     val streamCacheLimitMb: Int = 300,
-    val biliCookie: String = "",
+    val sourceCustomCookies: Map<String, String> = emptyMap(),
     val autoPlayNextChapter: Boolean = true,
 )
 
@@ -40,7 +40,7 @@ class AppPreferences(private val context: Context) {
         val DISABLED_SOURCES = stringSetPreferencesKey("disabled_source_ids")
         val RULE_REPO_URLS = stringPreferencesKey("rule_repo_urls_json")
         val STREAM_CACHE_LIMIT_MB = intPreferencesKey("stream_cache_limit_mb")
-        val BILI_COOKIE = stringPreferencesKey("bili_custom_cookie")
+        val SOURCE_CUSTOM_COOKIES = stringPreferencesKey("source_custom_cookies_json")
         val AUTO_PLAY_NEXT_CHAPTER = booleanPreferencesKey("auto_play_next_chapter")
     }
 
@@ -61,6 +61,10 @@ class AppPreferences(private val context: Context) {
             ?.let { raw -> runCatching { HttpClientProvider.json.decodeFromString<List<String>>(raw) }.getOrNull() }
             ?: emptyList()
 
+        val customCookies = prefs[Keys.SOURCE_CUSTOM_COOKIES]
+            ?.let { raw -> runCatching { HttpClientProvider.json.decodeFromString<Map<String, String>>(raw) }.getOrNull() }
+            ?: emptyMap()
+
         UserPreferences(
             themeMode = theme,
             dynamicPlayerColor = prefs[Keys.DYNAMIC_COLOR] ?: true,
@@ -70,7 +74,7 @@ class AppPreferences(private val context: Context) {
             disabledSourceIds = prefs[Keys.DISABLED_SOURCES] ?: emptySet(),
             ruleRepoUrls = repoUrls,
             streamCacheLimitMb = prefs[Keys.STREAM_CACHE_LIMIT_MB] ?: 300,
-            biliCookie = prefs[Keys.BILI_COOKIE].orEmpty(),
+            sourceCustomCookies = customCookies,
             autoPlayNextChapter = prefs[Keys.AUTO_PLAY_NEXT_CHAPTER] ?: true,
         )
     }
@@ -142,8 +146,20 @@ class AppPreferences(private val context: Context) {
         context.teatimeDataStore.edit { it[Keys.STREAM_CACHE_LIMIT_MB] = limitMb.coerceIn(50, 2048) }
     }
 
-    suspend fun setBiliCookie(rawCookie: String) {
-        context.teatimeDataStore.edit { it[Keys.BILI_COOKIE] = rawCookie.trim() }
+    suspend fun setSourceCustomCookie(sourceId: String, rawCookie: String) {
+        context.teatimeDataStore.edit { prefs ->
+            val current = prefs[Keys.SOURCE_CUSTOM_COOKIES]
+                ?.let { runCatching { HttpClientProvider.json.decodeFromString<Map<String, String>>(it) }.getOrNull() }
+                .orEmpty()
+                .toMutableMap()
+            val trimmed = rawCookie.trim()
+            if (trimmed.isEmpty()) {
+                current.remove(sourceId)
+            } else {
+                current[sourceId] = trimmed
+            }
+            prefs[Keys.SOURCE_CUSTOM_COOKIES] = HttpClientProvider.json.encodeToString(current)
+        }
     }
 
     suspend fun setAutoPlayNextChapter(enabled: Boolean) {

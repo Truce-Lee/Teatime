@@ -20,6 +20,9 @@ interface MusicSource {
     val displayName: String
     val description: String
 
+    /** 该音源是否支持展开单曲关联的多分 P / 合集 / 章节列表 */
+    val supportsChapters: Boolean get() = false
+
     /** 关键词搜索单曲 */
     suspend fun searchTracks(query: String, page: Int = 1): List<Track>
 
@@ -44,6 +47,7 @@ data class RegisteredSource(
     val enabled: Boolean = true,
     val priority: Int = 0,
     val isCustomRule: Boolean = false,
+    val ruleType: String = "builtin", // "builtin" | "html" | "rss" | "js"
 )
 
 data class SourceTestResult(
@@ -70,7 +74,12 @@ class SourceRegistry {
     private val _sources = MutableStateFlow<List<RegisteredSource>>(emptyList())
     val sources: StateFlow<List<RegisteredSource>> = _sources.asStateFlow()
 
-    fun register(source: MusicSource, enabled: Boolean = true, isCustomRule: Boolean = false) {
+    fun register(
+        source: MusicSource,
+        enabled: Boolean = true,
+        isCustomRule: Boolean = false,
+        ruleType: String = if (isCustomRule) "html" else "builtin",
+    ) {
         _sources.update { current ->
             val filtered = current.filterNot { it.source.id == source.id }
             filtered + RegisteredSource(
@@ -78,6 +87,7 @@ class SourceRegistry {
                 enabled = enabled,
                 priority = filtered.size,
                 isCustomRule = isCustomRule,
+                ruleType = ruleType,
             )
         }
     }

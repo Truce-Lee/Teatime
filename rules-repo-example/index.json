@@ -1,7 +1,16 @@
 {
-  "name": "Teatime 示例公共规则仓库",
-  "description": "兼容 Kazumi 思路的公共规则仓库索引格式示例：可托管在 GitHub Raw，将此文件 Raw URL 添加至 App「公共规则仓库」即可一键浏览与安装。",
+  "name": "Teatime 示例公共规则与插件仓库",
+  "description": "兼容 Kazumi 思路的公共仓库索引示例：支持 QuickJS 外部脚本插件 (js)、网页选择器规则 (html) 与播客订阅 (rss)。",
   "rules": [
+    {
+      "id": "archive_org_public",
+      "name": "Internet Archive 公开音乐",
+      "version": "1.0.0",
+      "author": "Teatime",
+      "type": "js",
+      "description": "QuickJS 外部插件示例：检索并直连播放 Internet Archive 免费音频库",
+      "ruleUrl": "plugins/archive-org-music.js"
+    },
     {
       "id": "demo_rss_npr_music",
       "name": "公开 RSS 音乐播客示例",
@@ -26,7 +35,7 @@
       "version": "1.0.0",
       "author": "Teatime",
       "type": "html",
-      "description": "演示独立 ruleUrl 外链加载（也可像上一条那样直接内嵌 rule 对象）",
+      "description": "演示独立 ruleUrl 外链加载 CSS 选择器规则",
       "ruleUrl": "rules/sample-html.json"
     }
   ]

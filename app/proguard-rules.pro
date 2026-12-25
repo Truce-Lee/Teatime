@@ -19,6 +19,10 @@
 # Keep Media3 PlaybackService
 -keep class com.teatime.music.player.PlaybackService { *; }
 
+# Keep QuickJS native bindings & bridge classes
+-keep class com.dokar.quickjs.** { *; }
+-keep class com.teatime.music.source.engine.** { *; }
+
 # Suppress benign warnings from OkHttp / Jsoup optional JVM references
 -dontwarn okhttp3.**
 -dontwarn okio.**

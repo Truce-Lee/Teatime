@@ -47,9 +47,8 @@ import com.teatime.music.data.network.HttpClientProvider
 import com.teatime.music.domain.model.Playlist
 import com.teatime.music.domain.model.Track
 import com.teatime.music.player.MediaCacheHolder
-import com.teatime.music.source.engine.RuleBasedMusicSource
+import com.teatime.music.source.engine.QuickJsMusicSource
 import com.teatime.music.source.engine.SourceRule
-import com.teatime.music.source.impl.BiliPublicSource
 import com.teatime.music.source.impl.LocalDeviceSource
 import com.teatime.music.ui.components.MiniPlayerBar
 import com.teatime.music.ui.components.QueueBottomSheet
@@ -243,11 +242,7 @@ fun TeatimeAppRoot(container: AppContainer) {
                                 scope.launch { container.appPreferences.removeRuleRepoUrl(url) }
                             },
                             onInstallRule = { rule ->
-                                container.sourceRegistry.register(
-                                    source = RuleBasedMusicSource(rule, HttpClientProvider.client),
-                                    enabled = true,
-                                    isCustomRule = true,
-                                )
+                                container.registerCustomRule(rule, enabled = true)
                                 scope.launch {
                                     container.libraryRepository.saveRule(rule)
                                     snackbarHostState.showSnackbar("已从仓库安装：${rule.name}")
@@ -370,17 +365,16 @@ fun TeatimeAppRoot(container: AppContainer) {
                                 downloadedBytes = downloadedBytes,
                                 streamCacheBytes = streamCacheBytes,
                                 streamCacheLimitMb = userPrefs.streamCacheLimitMb,
-                                biliCookieConfigured = userPrefs.biliCookie.isNotBlank(),
+                                configuredCookieSourceIds = userPrefs.sourceCustomCookies.keys,
                                 themeMode = userPrefs.themeMode,
                                 dynamicPlayerColor = userPrefs.dynamicPlayerColor,
                                 enableOnlineLyrics = userPrefs.enableOnlineLyrics,
                                 onOpenRuleRepo = { activeDetail = DetailRoute.RuleRepository },
-                                onSaveBiliCookie = { rawCookie ->
-                                    container.biliPublicSource.setCustomCookie(rawCookie)
+                                onSaveSourceCookie = { sourceId, rawCookie ->
                                     scope.launch {
-                                        container.appPreferences.setBiliCookie(rawCookie)
+                                        container.updateSourceCustomCookie(sourceId, rawCookie)
                                         snackbarHostState.showSnackbar(
-                                            if (rawCookie.isBlank()) "已清除 B 站本地 Cookie（恢复匿名模式）" else "已保存 B 站本地 Cookie 并立即生效"
+                                            if (rawCookie.isBlank()) "已清除该插件本地 Cookie" else "已保存该插件本地 Cookie 并立即生效"
                                         )
                                     }
                                 },
@@ -392,18 +386,15 @@ fun TeatimeAppRoot(container: AppContainer) {
                                     container.sourceRegistry.unregister(id)
                                     scope.launch {
                                         container.libraryRepository.deleteRule(id)
-                                        snackbarHostState.showSnackbar("已移除自定义规则")
+                                        container.updateSourceCustomCookie(id, "")
+                                        snackbarHostState.showSnackbar("已移除外部插件")
                                     }
                                 },
                                 onTestSource = { id -> container.sourceRegistry.testSource(id) },
                                 onImportRuleJson = { rawJson ->
                                     runCatching {
                                         val rule = HttpClientProvider.json.decodeFromString<SourceRule>(rawJson)
-                                        container.sourceRegistry.register(
-                                            source = RuleBasedMusicSource(rule, HttpClientProvider.client),
-                                            enabled = true,
-                                            isCustomRule = true,
-                                        )
+                                        container.registerCustomRule(rule, enabled = true)
                                         scope.launch {
                                             container.libraryRepository.saveRule(rule)
                                             snackbarHostState.showSnackbar("已导入规则源：${rule.name}")
@@ -411,17 +402,22 @@ fun TeatimeAppRoot(container: AppContainer) {
                                         null
                                     }.getOrElse { e -> "JSON 解析失败：${e.localizedMessage}" }
                                 },
+                                onImportJsPlugin = { script ->
+                                    runCatching {
+                                        val rule = QuickJsMusicSource.inspectScriptToRule(script)
+                                        container.registerCustomRule(rule, enabled = true)
+                                        container.libraryRepository.saveRule(rule)
+                                        snackbarHostState.showSnackbar("已导入 JS 插件：${rule.name}")
+                                        rule.name
+                                    }
+                                },
                                 onImportRulesFromUrl = { url ->
                                     container.ruleRepositoryClient.importRulesFromUrl(url).map { rules ->
                                         rules.forEach { rule ->
-                                            container.sourceRegistry.register(
-                                                source = RuleBasedMusicSource(rule, HttpClientProvider.client),
-                                                enabled = true,
-                                                isCustomRule = true,
-                                            )
+                                            container.registerCustomRule(rule, enabled = true)
                                             container.libraryRepository.saveRule(rule)
                                         }
-                                        snackbarHostState.showSnackbar("成功从链接导入 ${rules.size} 个音源")
+                                        snackbarHostState.showSnackbar("成功从链接导入 ${rules.size} 个音源插件")
                                         rules.size
                                     }
                                 },
@@ -586,17 +582,17 @@ fun TeatimeAppRoot(container: AppContainer) {
                             alternativeTracks = container.sourceRegistry.findAlternatives(target)
                         }
                     },
-                    onOpenChapters = if (target.sourceId == BiliPublicSource.SOURCE_ID) {
+                    onOpenChapters = if (container.sourceRegistry.getSource(target.sourceId)?.supportsChapters == true) {
                         {
-                            val bvid = target.extras["bvid"] ?: target.trackId.substringBefore('#')
+                            val chapterKey = target.extras["chapterKey"] ?: target.trackId.substringBefore('#')
                             showFullPlayer = false
                             activeDetail = DetailRoute.RemotePlaylist(
                                 Playlist(
-                                    id = bvid,
-                                    name = "${target.album.ifBlank { target.title }}（分P/合集）",
+                                    id = chapterKey,
+                                    name = "${target.album.ifBlank { target.title }}（分集/合集）",
                                     description = target.artist,
                                     coverUrl = target.coverUrl,
-                                    sourceId = BiliPublicSource.SOURCE_ID,
+                                    sourceId = target.sourceId,
                                     isLocal = false,
                                 )
                             )

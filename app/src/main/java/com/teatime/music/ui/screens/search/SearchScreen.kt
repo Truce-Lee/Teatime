@@ -54,7 +54,7 @@ import com.teatime.music.ui.components.TrackRowItem
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-private val QUICK_SUGGESTIONS = listOf("Sony Music", "轻音少女", "lofi", "anime", "jazz")
+private val QUICK_SUGGESTIONS = listOf("lofi", "anime", "jazz", "piano", "acoustic")
 
 @Composable
 fun SearchScreen(
@@ -122,7 +122,7 @@ fun SearchScreen(
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text("搜歌名、歌手、BV号、b23.tv 或电台...") },
+            placeholder = { Text("搜歌名、歌手、电台或外部插件内容...") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
@@ -268,7 +268,7 @@ fun SearchScreen(
                 }
 
                 Text(
-                    text = "提示：直接输入 BV 号或 b23.tv 分享短链，可自动展开该视频全部分 P / 合集；若 B 站偶发受限，可在「音源」页配置可选本地 Cookie 或切换 Audius / 全球电台。",
+                    text = "提示：可在「音源」页通过公共仓库、URL 或脚本导入 QuickJS / HTML / RSS 外部音源插件，拓展更多公开音频源。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

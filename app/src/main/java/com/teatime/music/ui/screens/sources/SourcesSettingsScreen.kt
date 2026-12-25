@@ -50,6 +50,47 @@ import com.teatime.music.ui.components.formatBytes
 import com.teatime.music.ui.theme.AppThemeMode
 import kotlinx.coroutines.launch
 
+private enum class ImportSourceMode(val label: String) {
+    URL("URL / .js / RSS"),
+    JS_SCRIPT("粘贴 JS 插件"),
+    JSON_RULE("粘贴 JSON"),
+}
+
+private val JS_PLUGIN_TEMPLATE = """
+// Teatime QuickJS 外部音源插件模板
+globalThis.teatimePlugin = {
+  id: "demo_js_plugin",
+  name: "示例 JS 插件",
+  version: "1.0.0",
+  author: "Community",
+  description: "通过 QuickJS 沙箱调用公开 HTTP API 的插件模板",
+  supportsChapters: false,
+
+  async searchTracks(query, page) {
+    const url = "https://api.audius.co/v1/tracks/search?query=" +
+      encodeURIComponent(query || "lofi") + "&limit=10&app_name=TeatimeJS";
+    const resp = JSON.parse(await teatime.httpGet(url));
+    const json = JSON.parse(resp.body);
+    return (json.data || []).map(item => ({
+      trackId: item.id,
+      title: item.title,
+      artist: (item.user && item.user.name) || "Artist",
+      album: item.genre || "Audius",
+      coverUrl: item.artwork ? item.artwork["480x480"] : null,
+      durationMs: (item.duration || 0) * 1000
+    }));
+  },
+
+  async resolveStream(track) {
+    return {
+      url: "https://api.audius.co/v1/tracks/" + track.trackId + "/stream?app_name=TeatimeJS",
+      mimeType: "audio/mpeg",
+      bitrateKbps: 320
+    };
+  }
+};
+""".trimIndent()
+
 private val HTML_RULE_TEMPLATE = """
 {
   "id": "custom_web_demo",
@@ -88,16 +129,17 @@ fun SourcesSettingsScreen(
     downloadedBytes: Long,
     streamCacheBytes: Long,
     streamCacheLimitMb: Int,
-    biliCookieConfigured: Boolean,
+    configuredCookieSourceIds: Set<String>,
     themeMode: AppThemeMode,
     dynamicPlayerColor: Boolean,
     enableOnlineLyrics: Boolean,
     onOpenRuleRepo: () -> Unit,
-    onSaveBiliCookie: (String) -> Unit,
+    onSaveSourceCookie: (String, String) -> Unit,
     onToggleSource: (String, Boolean) -> Unit,
     onDeleteCustomRule: (String) -> Unit,
     onTestSource: suspend (String) -> SourceTestResult,
     onImportRuleJson: (String) -> String?,
+    onImportJsPlugin: suspend (String) -> Result<String>,
     onImportRulesFromUrl: suspend (String) -> Result<Int>,
     onChangeThemeMode: (AppThemeMode) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
@@ -113,18 +155,20 @@ fun SourcesSettingsScreen(
     val clipboard = LocalClipboardManager.current
 
     var showImportRuleDialog by remember { mutableStateOf(false) }
-    var importByUrlMode by remember { mutableStateOf(true) }
+    var importMode by remember { mutableStateOf(ImportSourceMode.URL) }
     var ruleUrlInput by remember { mutableStateOf("") }
+    var jsScriptInput by remember { mutableStateOf("") }
     var ruleJsonInput by remember { mutableStateOf("") }
     var importRuleError by remember { mutableStateOf<String?>(null) }
-    var isImportingUrl by remember { mutableStateOf(false) }
+    var isImporting by remember { mutableStateOf(false) }
+
+    var editingCookieSource by remember { mutableStateOf<RegisteredSource?>(null) }
+    var cookieInput by remember { mutableStateOf("") }
 
     var exportedBackupText by remember { mutableStateOf<String?>(null) }
     var showImportBackupDialog by remember { mutableStateOf(false) }
     var backupJsonInput by remember { mutableStateOf("") }
     var backupStatusMsg by remember { mutableStateOf<String?>(null) }
-    var showBiliCookieDialog by remember { mutableStateOf(false) }
-    var biliCookieInput by remember { mutableStateOf("") }
 
     val testResults = remember { mutableStateMapOf<String, String>() }
 
@@ -148,12 +192,12 @@ fun SourcesSettingsScreen(
                 }) {
                     Icon(Icons.Rounded.Add, contentDescription = null)
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("导入源")
+                    Text("导入插件")
                 }
             }
         }
 
-        // 类 Kazumi 公共规则仓库卡片入口
+        // 类 Kazumi 公共规则/插件仓库入口
         item {
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -172,9 +216,9 @@ fun SourcesSettingsScreen(
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("公共规则仓库", style = MaterialTheme.typography.titleMedium)
+                        Text("公共规则 / 插件仓库", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = if (repoCount > 0) "已添加 $repoCount 个仓库 · 一键安装与更新规则" else "添加 GitHub / 静态 JSON 仓库 URL 浏览并安装音源",
+                            text = if (repoCount > 0) "已添加 $repoCount 个仓库 · 支持 JS 插件与 HTML/RSS 规则" else "添加外部 index.json 仓库地址，一键安装与更新插件",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -188,13 +232,14 @@ fun SourcesSettingsScreen(
 
         item {
             Text(
-                text = "已注册音源（壳与源解耦）",
+                text = "已注册音源（壳与源完全解耦）",
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
 
         items(registeredSources, key = { it.source.id }) { reg ->
+            val hasCustomCookie = reg.source.id in configuredCookieSourceIds
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 tonalElevation = 1.dp,
@@ -206,13 +251,47 @@ fun SourcesSettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(reg.source.displayName, style = MaterialTheme.typography.titleMedium)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(reg.source.displayName, style = MaterialTheme.typography.titleMedium)
+                                if (reg.isCustomRule) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(4.dp),
+                                    ) {
+                                        Text(
+                                            text = reg.ruleType.uppercase(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                }
+                            }
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = reg.source.description,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                        if (reg.isCustomRule) {
+                            IconButton(onClick = {
+                                cookieInput = ""
+                                editingCookieSource = reg
+                            }) {
+                                Icon(
+                                    imageVector = TeatimeIcons.Key,
+                                    contentDescription = "配置可选 Cookie",
+                                    tint = if (hasCustomCookie) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
                         }
                         IconButton(onClick = {
                             testResults[reg.source.id] = "检测中..."
@@ -232,7 +311,7 @@ fun SourcesSettingsScreen(
                             IconButton(onClick = { onDeleteCustomRule(reg.source.id) }) {
                                 Icon(
                                     imageVector = TeatimeIcons.DeleteOutline,
-                                    contentDescription = "删除规则",
+                                    contentDescription = "删除插件",
                                     tint = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(20.dp),
                                 )
@@ -254,39 +333,6 @@ fun SourcesSettingsScreen(
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
                         )
-                    }
-                }
-            }
-        }
-
-        item {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                tonalElevation = 1.dp,
-                color = MaterialTheme.colorScheme.surface,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("B 站可选 Cookie（仅本地存储）", style = MaterialTheme.typography.titleMedium)
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = if (biliCookieConfigured) {
-                                "已配置本地 Cookie · 搜索更稳定且可解锁更高音质"
-                            } else {
-                                "未配置（匿名模式）· 偶发 412/-352 风控时可按需填入"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedButton(onClick = { showBiliCookieDialog = true }) {
-                        Text(if (biliCookieConfigured) "管理" else "配置")
                     }
                 }
             }
@@ -367,10 +413,10 @@ fun SourcesSettingsScreen(
                 color = MaterialTheme.colorScheme.surface,
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("离线下载与边播边缓存", style = MaterialTheme.typography.titleMedium)
+                    Text("离线缓存与边播边缓存", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "已下载：$downloadedCount 首（${formatBytes(downloadedBytes)}） · 边播缓存：${formatBytes(streamCacheBytes)}",
+                        text = "已缓存曲目：$downloadedCount 首（${formatBytes(downloadedBytes)}） · 流缓存：${formatBytes(streamCacheBytes)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -404,7 +450,7 @@ fun SourcesSettingsScreen(
                             enabled = downloadedCount > 0,
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("清空已下载")
+                            Text("清空离线曲目")
                         }
                     }
                 }
@@ -459,7 +505,7 @@ fun SourcesSettingsScreen(
 
         item {
             Text(
-                text = "Teatime v${BuildConfig.VERSION_NAME} · 纯净原生 Android 轻量化架构",
+                text = "Teatime v${BuildConfig.VERSION_NAME} · 原生轻量化 QuickJS 插件架构",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
@@ -469,60 +515,83 @@ fun SourcesSettingsScreen(
 
     if (showImportRuleDialog) {
         AlertDialog(
-            onDismissRequest = { if (!isImportingUrl) showImportRuleDialog = false },
-            title = { Text("导入外部音源") },
+            onDismissRequest = { if (!isImporting) showImportRuleDialog = false },
+            title = { Text("导入外部音源插件") },
             text = {
                 Column {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = importByUrlMode,
-                            onClick = {
-                                importByUrlMode = true
-                                importRuleError = null
-                            },
-                            label = { Text("URL / RSS 链接") },
-                        )
-                        FilterChip(
-                            selected = !importByUrlMode,
-                            onClick = {
-                                importByUrlMode = false
-                                importRuleError = null
-                            },
-                            label = { Text("粘贴 JSON") },
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ImportSourceMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = importMode == mode,
+                                onClick = {
+                                    importMode = mode
+                                    importRuleError = null
+                                },
+                                label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    if (importByUrlMode) {
-                        Text(
-                            text = "支持单条/批量 JSON 规则链接、规则仓库 index.json 或公开播客 RSS 链接：",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = ruleUrlInput,
-                            onValueChange = { ruleUrlInput = it },
-                            placeholder = { Text("https://.../rule.json 或 feed.xml") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                        ) {
-                            TextButton(onClick = { ruleJsonInput = HTML_RULE_TEMPLATE }) { Text("HTML 模板") }
-                            TextButton(onClick = { ruleJsonInput = RSS_RULE_TEMPLATE }) { Text("RSS 模板") }
+                    when (importMode) {
+                        ImportSourceMode.URL -> {
+                            Text(
+                                text = "支持 .js 插件直链、规则仓库 index.json、JSON 规则链接或公开 RSS 链接：",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = ruleUrlInput,
+                                onValueChange = { ruleUrlInput = it },
+                                placeholder = { Text("https://.../plugin.js 或 index.json") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
-                        OutlinedTextField(
-                            value = ruleJsonInput,
-                            onValueChange = { ruleJsonInput = it },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(200.dp),
-                            textStyle = MaterialTheme.typography.bodySmall,
-                        )
+
+                        ImportSourceMode.JS_SCRIPT -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "导出 globalThis.teatimePlugin",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                TextButton(onClick = { jsScriptInput = JS_PLUGIN_TEMPLATE }) {
+                                    Text("填入 JS 模板")
+                                }
+                            }
+                            OutlinedTextField(
+                                value = jsScriptInput,
+                                onValueChange = { jsScriptInput = it },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(220.dp),
+                                textStyle = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+
+                        ImportSourceMode.JSON_RULE -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(onClick = { ruleJsonInput = HTML_RULE_TEMPLATE }) { Text("HTML 模板") }
+                                TextButton(onClick = { ruleJsonInput = RSS_RULE_TEMPLATE }) { Text("RSS 模板") }
+                            }
+                            OutlinedTextField(
+                                value = ruleJsonInput,
+                                onValueChange = { ruleJsonInput = it },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(200.dp),
+                                textStyle = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                     }
 
                     if (!importRuleError.isNullOrBlank()) {
@@ -537,38 +606,62 @@ fun SourcesSettingsScreen(
             },
             confirmButton = {
                 TextButton(
-                    enabled = !isImportingUrl,
+                    enabled = !isImporting,
                     onClick = {
-                        if (importByUrlMode) {
-                            val target = ruleUrlInput.trim()
-                            if (target.isEmpty()) {
-                                importRuleError = "请输入有效链接"
-                                return@TextButton
-                            }
-                            isImportingUrl = true
-                            importRuleError = null
-                            scope.launch {
-                                val res = onImportRulesFromUrl(target)
-                                isImportingUrl = false
-                                if (res.isSuccess) {
-                                    ruleUrlInput = ""
-                                    showImportRuleDialog = false
-                                } else {
-                                    importRuleError = "导入失败：${res.exceptionOrNull()?.localizedMessage}"
+                        when (importMode) {
+                            ImportSourceMode.URL -> {
+                                val target = ruleUrlInput.trim()
+                                if (target.isEmpty()) {
+                                    importRuleError = "请输入有效链接"
+                                    return@TextButton
+                                }
+                                isImporting = true
+                                importRuleError = null
+                                scope.launch {
+                                    val res = onImportRulesFromUrl(target)
+                                    isImporting = false
+                                    if (res.isSuccess) {
+                                        ruleUrlInput = ""
+                                        showImportRuleDialog = false
+                                    } else {
+                                        importRuleError = "导入失败：${res.exceptionOrNull()?.localizedMessage}"
+                                    }
                                 }
                             }
-                        } else {
-                            val err = onImportRuleJson(ruleJsonInput)
-                            if (err == null) {
-                                ruleJsonInput = ""
-                                showImportRuleDialog = false
-                            } else {
-                                importRuleError = err
+
+                            ImportSourceMode.JS_SCRIPT -> {
+                                val script = jsScriptInput.trim()
+                                if (script.isEmpty()) {
+                                    importRuleError = "请粘贴 JS 插件代码"
+                                    return@TextButton
+                                }
+                                isImporting = true
+                                importRuleError = null
+                                scope.launch {
+                                    val res = onImportJsPlugin(script)
+                                    isImporting = false
+                                    if (res.isSuccess) {
+                                        jsScriptInput = ""
+                                        showImportRuleDialog = false
+                                    } else {
+                                        importRuleError = "脚本解析失败：${res.exceptionOrNull()?.localizedMessage}"
+                                    }
+                                }
+                            }
+
+                            ImportSourceMode.JSON_RULE -> {
+                                val err = onImportRuleJson(ruleJsonInput)
+                                if (err == null) {
+                                    ruleJsonInput = ""
+                                    showImportRuleDialog = false
+                                } else {
+                                    importRuleError = err
+                                }
                             }
                         }
                     }
                 ) {
-                    if (isImportingUrl) {
+                    if (isImporting) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     } else {
                         Text("导入并启用")
@@ -577,9 +670,56 @@ fun SourcesSettingsScreen(
             },
             dismissButton = {
                 TextButton(
-                    enabled = !isImportingUrl,
+                    enabled = !isImporting,
                     onClick = { showImportRuleDialog = false },
                 ) { Text("取消") }
+            },
+        )
+    }
+
+    editingCookieSource?.let { reg ->
+        val hasExisting = reg.source.id in configuredCookieSourceIds
+        AlertDialog(
+            onDismissRequest = { editingCookieSource = null },
+            title = { Text("配置「${reg.source.displayName}」本地 Cookie") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "可选功能：仅保存在本机 DataStore，不会上传到任何第三方服务器，仅注入该插件发出的请求中。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = cookieInput,
+                        onValueChange = { cookieInput = it },
+                        placeholder = { Text("key1=value1; key2=value2;") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp),
+                        textStyle = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onSaveSourceCookie(reg.source.id, cookieInput)
+                        editingCookieSource = null
+                    }
+                ) { Text("保存生效") }
+            },
+            dismissButton = {
+                Row {
+                    if (hasExisting) {
+                        TextButton(
+                            onClick = {
+                                onSaveSourceCookie(reg.source.id, "")
+                                editingCookieSource = null
+                            }
+                        ) { Text("清除", color = MaterialTheme.colorScheme.error) }
+                    }
+                    TextButton(onClick = { editingCookieSource = null }) { Text("取消") }
+                }
             },
         )
     }
@@ -647,54 +787,6 @@ fun SourcesSettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showImportBackupDialog = false }) { Text("取消") }
-            },
-        )
-    }
-
-    if (showBiliCookieDialog) {
-        AlertDialog(
-            onDismissRequest = { showBiliCookieDialog = false },
-            title = { Text("配置 B 站本地 Cookie") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "可选功能：仅保存在本机 DataStore，不会上传到任何第三方服务器。填入包含 SESSDATA 的 Cookie 字符串可有效缓解匿名搜索风控并提升音质。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = biliCookieInput,
-                        onValueChange = { biliCookieInput = it },
-                        placeholder = { Text("SESSDATA=...; buvid3=...;") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp),
-                        textStyle = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onSaveBiliCookie(biliCookieInput)
-                        biliCookieInput = ""
-                        showBiliCookieDialog = false
-                    }
-                ) { Text("保存生效") }
-            },
-            dismissButton = {
-                Row {
-                    if (biliCookieConfigured) {
-                        TextButton(
-                            onClick = {
-                                onSaveBiliCookie("")
-                                biliCookieInput = ""
-                                showBiliCookieDialog = false
-                            }
-                        ) { Text("清除", color = MaterialTheme.colorScheme.error) }
-                    }
-                    TextButton(onClick = { showBiliCookieDialog = false }) { Text("取消") }
-                }
             },
         )
     }

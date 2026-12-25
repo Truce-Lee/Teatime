@@ -1,6 +1,7 @@
 package com.teatime.music.source.repo
 
 import com.teatime.music.data.network.HttpClientProvider
+import com.teatime.music.source.engine.QuickJsMusicSource
 import com.teatime.music.source.engine.SourceRule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -110,7 +111,7 @@ class RuleRepositoryClient(
         }
 
     /**
-     * 安装仓库中的某一条规则（若已内嵌 rule 直接返回，否则下载 ruleUrl 对应 JSON）。
+     * 安装仓库中的某一条规则（支持内嵌 rule、独立 .json 规则以及独立 .js QuickJS 插件）。
      */
     suspend fun fetchRuleDetail(item: RepoRuleItem): Result<SourceRule> = withContext(Dispatchers.IO) {
         runCatching {
@@ -118,19 +119,33 @@ class RuleRepositoryClient(
             val url = item.ruleUrl?.takeIf { it.isNotBlank() }
                 ?: error("该条目缺少 ruleUrl 或内嵌规则定义")
             val raw = fetchString(url)
-            HttpClientProvider.json.decodeFromString<SourceRule>(raw)
+            if (item.type.equals("js", ignoreCase = true) ||
+                url.substringBefore('?').endsWith(".js", ignoreCase = true)
+            ) {
+                QuickJsMusicSource.inspectScriptToRule(raw)
+            } else {
+                HttpClientProvider.json.decodeFromString<SourceRule>(raw)
+            }
         }
     }
 
     /**
-     * 直接从任意 URL 导入一条或多条 JSON 规则（支持单对象、数组或仓库索引）。
+     * 直接从任意 URL 导入一条或多条规则/插件（支持 .js 脚本、单对象/数组 JSON、仓库 index.json 或 RSS Feed）。
      */
     suspend fun importRulesFromUrl(url: String): Result<List<SourceRule>> = withContext(Dispatchers.IO) {
         runCatching {
             val trimmed = url.trim()
-            // 若是 RSS/XML 播客地址，自动包装为 RSS 规则源
-            if (trimmed.endsWith(".xml", true) ||
-                trimmed.endsWith(".rss", true) ||
+            val cleanPath = trimmed.substringBefore('?')
+
+            // 1. 直接指向 .js 外部插件文件
+            if (cleanPath.endsWith(".js", ignoreCase = true)) {
+                val script = fetchString(trimmed)
+                return@runCatching listOf(QuickJsMusicSource.inspectScriptToRule(script))
+            }
+
+            // 2. RSS / XML 播客地址，自动包装为 RSS 规则源
+            if (cleanPath.endsWith(".xml", true) ||
+                cleanPath.endsWith(".rss", true) ||
                 trimmed.contains("feed", true)
             ) {
                 val content = fetchString(trimmed)
