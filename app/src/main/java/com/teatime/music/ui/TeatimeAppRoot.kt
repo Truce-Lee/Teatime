@@ -30,7 +30,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,7 +40,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.teatime.music.AppContainer
+import com.teatime.music.attempt
 import com.teatime.music.data.local.UserPreferences
 import com.teatime.music.data.network.HttpClientProvider
 import com.teatime.music.domain.model.Playlist
@@ -87,16 +88,16 @@ fun TeatimeAppRoot(container: AppContainer) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val userPrefs by container.appPreferences.preferences.collectAsState(initial = UserPreferences())
-    val playbackState by container.playerController.state.collectAsState()
-    val favorites by container.libraryRepository.favorites.collectAsState(initial = emptyList())
-    val recentPlayed by container.libraryRepository.recentPlayed.collectAsState(initial = emptyList())
-    val downloadedTracks by container.libraryRepository.downloadedTracks.collectAsState(initial = emptyList())
-    val downloadTasks by container.downloadManager.tasks.collectAsState()
-    val playlists by container.libraryRepository.playlists.collectAsState(initial = emptyList())
-    val registeredSources by container.sourceRegistry.sources.collectAsState()
+    val userPrefs by container.appPreferences.preferences.collectAsStateWithLifecycle(initialValue = UserPreferences())
+    val playbackState by container.playerController.state.collectAsStateWithLifecycle()
+    val favorites by container.libraryRepository.favorites.collectAsStateWithLifecycle(initialValue = emptyList())
+    val recentPlayed by container.libraryRepository.recentPlayed.collectAsStateWithLifecycle(initialValue = emptyList())
+    val downloadedTracks by container.libraryRepository.downloadedTracks.collectAsStateWithLifecycle(initialValue = emptyList())
+    val downloadTasks by container.downloadManager.tasks.collectAsStateWithLifecycle()
+    val playlists by container.libraryRepository.playlists.collectAsStateWithLifecycle(initialValue = emptyList())
+    val registeredSources by container.sourceRegistry.sources.collectAsStateWithLifecycle()
 
-    var currentTab by remember { mutableStateOf(RootTab.LIBRARY) }
+    var currentTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(RootTab.LIBRARY) }
     var activeDetail by remember { mutableStateOf<DetailRoute?>(null) }
     var remoteTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
     var localTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
@@ -176,7 +177,8 @@ fun TeatimeAppRoot(container: AppContainer) {
     LaunchedEffect(activeDetail) {
         when (val route = activeDetail) {
             is DetailRoute.RemotePlaylist -> {
-                remoteTracks = runCatching {
+                remoteTracks = emptyList()
+                remoteTracks = attempt {
                     container.sourceRegistry.getSource(route.playlist.sourceId)
                         ?.getPlaylistTracks(route.playlist.id)
                         .orEmpty()
@@ -198,8 +200,9 @@ fun TeatimeAppRoot(container: AppContainer) {
                 bottomBar = {
                     Column {
                         MiniPlayerBar(
+                            position = container.playerController.position,
                             playbackState = playbackState,
-                            onExpand = { showFullPlayer = true },
+                            onExpand = { if (playbackState.currentTrack != null) showFullPlayer = true },
                             onTogglePlay = { container.playerController.togglePlayPause() },
                             onSkipNext = { container.playerController.skipNext() },
                             onSkipPrevious = { container.playerController.skipPrevious() },
@@ -242,11 +245,8 @@ fun TeatimeAppRoot(container: AppContainer) {
                                 scope.launch { container.appPreferences.removeRuleRepoUrl(url) }
                             },
                             onInstallRule = { rule ->
-                                container.registerCustomRule(rule, enabled = true)
-                                scope.launch {
-                                    container.libraryRepository.saveRule(rule)
-                                    snackbarHostState.showSnackbar("已从仓库安装：${rule.name}")
-                                }
+                                container.plugins.install(listOf(rule))
+                                scope.launch { snackbarHostState.showSnackbar("已安装：${rule.name}，更新后请重新授权 Cookie") }
                             },
                         )
                     } else if (detail != null) {
@@ -257,9 +257,9 @@ fun TeatimeAppRoot(container: AppContainer) {
                             DetailRoute.LocalAudio -> Quad("本地音乐", "设备音频扫描", null, localTracks)
                             DetailRoute.RuleRepository -> Quad("", "", null, emptyList())
                             is DetailRoute.LocalPlaylist -> {
-                                val list by container.libraryRepository
-                                    .observeTracksInPlaylist(detail.playlist.id)
-                                    .collectAsState(initial = emptyList())
+                                val list by remember(detail.playlist.id) {
+                                    container.libraryRepository.observeTracksInPlaylist(detail.playlist.id)
+                                }.collectAsStateWithLifecycle(initialValue = emptyList())
                                 val latestName = playlists.firstOrNull { it.id == detail.playlist.id }?.name
                                     ?: detail.playlist.name
                                 Quad(latestName, "自建歌单", detail.playlist.coverUrl, list)
@@ -370,12 +370,11 @@ fun TeatimeAppRoot(container: AppContainer) {
                                 dynamicPlayerColor = userPrefs.dynamicPlayerColor,
                                 enableOnlineLyrics = userPrefs.enableOnlineLyrics,
                                 onOpenRuleRepo = { activeDetail = DetailRoute.RuleRepository },
-                                onSaveSourceCookie = { sourceId, rawCookie ->
+                                onSaveSourceCookie = { source, grant ->
                                     scope.launch {
-                                        container.updateSourceCustomCookie(sourceId, rawCookie)
-                                        snackbarHostState.showSnackbar(
-                                            if (rawCookie.isBlank()) "已清除该插件本地 Cookie" else "已保存该插件本地 Cookie 并立即生效"
-                                        )
+                                        attempt { container.plugins.setGrant(source, grant) }
+                                            .onSuccess { snackbarHostState.showSnackbar(if (grant == null) "已清除 Cookie" else "已授权 ${grant.host}") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.message ?: "保存失败") }
                                     }
                                 },
                                 onToggleSource = { id, enabled ->
@@ -383,41 +382,30 @@ fun TeatimeAppRoot(container: AppContainer) {
                                     scope.launch { container.appPreferences.setSourceEnabled(id, enabled) }
                                 },
                                 onDeleteCustomRule = { id ->
-                                    container.sourceRegistry.unregister(id)
                                     scope.launch {
-                                        container.libraryRepository.deleteRule(id)
-                                        container.updateSourceCustomCookie(id, "")
-                                        snackbarHostState.showSnackbar("已移除外部插件")
+                                        attempt { container.plugins.delete(id) }
+                                            .onSuccess { snackbarHostState.showSnackbar("已移除外部插件") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.message ?: "删除失败") }
                                     }
                                 },
                                 onTestSource = { id -> container.sourceRegistry.testSource(id) },
-                                onImportRuleJson = { rawJson ->
-                                    runCatching {
-                                        val rule = HttpClientProvider.json.decodeFromString<SourceRule>(rawJson)
-                                        container.registerCustomRule(rule, enabled = true)
-                                        scope.launch {
-                                            container.libraryRepository.saveRule(rule)
-                                            snackbarHostState.showSnackbar("已导入规则源：${rule.name}")
-                                        }
-                                        null
-                                    }.getOrElse { e -> "JSON 解析失败：${e.localizedMessage}" }
+                                onImportRuleJson = { raw ->
+                                    attempt {
+                                        val rule = HttpClientProvider.json.decodeFromString<SourceRule>(raw)
+                                        container.plugins.install(listOf(rule))
+                                    }.exceptionOrNull()?.let { it.message ?: "规则导入失败" }
                                 },
                                 onImportJsPlugin = { script ->
-                                    runCatching {
+                                    attempt {
                                         val rule = QuickJsMusicSource.inspectScriptToRule(script)
-                                        container.registerCustomRule(rule, enabled = true)
-                                        container.libraryRepository.saveRule(rule)
-                                        snackbarHostState.showSnackbar("已导入 JS 插件：${rule.name}")
+                                        container.plugins.install(listOf(rule))
                                         rule.name
                                     }
                                 },
                                 onImportRulesFromUrl = { url ->
-                                    container.ruleRepositoryClient.importRulesFromUrl(url).map { rules ->
-                                        rules.forEach { rule ->
-                                            container.registerCustomRule(rule, enabled = true)
-                                            container.libraryRepository.saveRule(rule)
-                                        }
-                                        snackbarHostState.showSnackbar("成功从链接导入 ${rules.size} 个音源插件")
+                                    attempt {
+                                        val rules = container.ruleRepositoryClient.importRulesFromUrl(url).getOrThrow()
+                                        container.plugins.install(rules)
                                         rules.size
                                     }
                                 },
@@ -428,7 +416,10 @@ fun TeatimeAppRoot(container: AppContainer) {
                                     scope.launch { container.appPreferences.setDynamicPlayerColor(enabled) }
                                 },
                                 onToggleOnlineLyrics = { enabled ->
-                                    scope.launch { container.appPreferences.setEnableOnlineLyrics(enabled) }
+                                    scope.launch {
+                                        container.appPreferences.setEnableOnlineLyrics(enabled)
+                                        container.playerController.lyrics.onlineChanged()
+                                    }
                                 },
                                 onChangeCacheLimitMb = { mb ->
                                     scope.launch {
@@ -442,7 +433,10 @@ fun TeatimeAppRoot(container: AppContainer) {
                                     snackbarHostState.showSnackbar("已清理在线边播边缓存")
                                 },
                                 onClearAllDownloads = {
-                                    container.downloadManager.clearAllDownloads()
+                                    attempt { container.downloadManager.clearAllDownloads() }.onFailure {
+                                        snackbarHostState.showSnackbar(it.message ?: "清理失败")
+                                        return@SourcesSettingsScreen
+                                    }
                                     downloadedBytes = container.downloadManager.getTotalDownloadedBytes()
                                     snackbarHostState.showSnackbar("已清空全部离线下载文件")
                                 },
@@ -469,6 +463,7 @@ fun TeatimeAppRoot(container: AppContainer) {
                 val cur = playbackState.currentTrack
                 if (cur != null) {
                     FullPlayerScreen(
+                        position = container.playerController.position,
                         playbackState = playbackState,
                         isFavorite = cur.uid in favoriteUids,
                         isDownloaded = cur.uid in downloadedUids,
@@ -480,7 +475,9 @@ fun TeatimeAppRoot(container: AppContainer) {
                             scope.launch { container.libraryRepository.toggleFavorite(cur) }
                         },
                         onDownloadTrack = { target ->
-                            container.downloadManager.startDownload(target) { res ->
+                            if (downloadTasks[target.uid]?.isDownloading == true) {
+                                container.downloadManager.cancelDownload(target.uid)
+                            } else container.downloadManager.startDownload(target) { res ->
                                 scope.launch {
                                     snackbarHostState.showSnackbar(
                                         res.getOrElse { it.localizedMessage ?: "下载失败" }
@@ -514,8 +511,8 @@ fun TeatimeAppRoot(container: AppContainer) {
                         },
                         onSetSpeed = { container.playerController.setPlaybackSpeed(it) },
                         onSetSleepTimer = { container.playerController.setSleepTimer(it) },
-                        onAdjustLyricOffset = { container.playerController.adjustLyricOffset(it) },
-                        onRetryLyrics = { container.playerController.retryFetchLyrics() },
+                        lyricController = container.playerController.lyrics,
+                        onlineLyrics = userPrefs.enableOnlineLyrics,
                         onUpdateTrim = { s, e -> container.playerController.updateCurrentTrackTrim(s, e) },
                     )
                 }
@@ -555,6 +552,7 @@ fun TeatimeAppRoot(container: AppContainer) {
                             snackbarHostState.showSnackbar(if (fav) "已加入我喜欢的音乐" else "已取消喜欢")
                         }
                     },
+                    onCancelDownload = { container.downloadManager.cancelDownload(target.uid) },
                     onDownload = {
                         container.downloadManager.startDownload(target) { res ->
                             scope.launch {
@@ -566,7 +564,10 @@ fun TeatimeAppRoot(container: AppContainer) {
                     },
                     onDeleteDownload = {
                         scope.launch {
-                            container.downloadManager.deleteDownload(target)
+                            attempt { container.downloadManager.deleteDownload(target) }.onFailure {
+                                snackbarHostState.showSnackbar(it.message ?: "删除失败")
+                                return@launch
+                            }
                             downloadedBytes = container.downloadManager.getTotalDownloadedBytes()
                             snackbarHostState.showSnackbar("已删除离线文件")
                         }
@@ -613,9 +614,9 @@ fun TeatimeAppRoot(container: AppContainer) {
 
             // 歌单内快速选歌弹窗（支持在线搜索 / 我喜欢 / 最近播放 / 本地音乐连续添加）
             addingToPlaylist?.let { targetPlaylist ->
-                val currentPlTracks by container.libraryRepository
-                    .observeTracksInPlaylist(targetPlaylist.id)
-                    .collectAsState(initial = emptyList())
+                val currentPlTracks by remember(targetPlaylist.id) {
+                    container.libraryRepository.observeTracksInPlaylist(targetPlaylist.id)
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
                 val existingUids = remember(currentPlTracks) { currentPlTracks.map { it.uid }.toSet() }
                 AddTracksToPlaylistSheet(
                     playlistName = targetPlaylist.name,

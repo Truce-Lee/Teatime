@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -58,10 +57,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.palette.graphics.Palette
 import coil3.ImageLoader
 import coil3.request.ImageRequest
@@ -72,15 +70,18 @@ import com.teatime.music.data.download.DownloadTaskState
 import com.teatime.music.domain.model.PlayRepeatMode
 import com.teatime.music.domain.model.Track
 import com.teatime.music.player.PlaybackUiState
+import com.teatime.music.player.LyricController
 import com.teatime.music.ui.components.CoverArtwork
 import com.teatime.music.ui.components.TeatimeIcons
 import com.teatime.music.ui.components.formatDuration
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FullPlayerScreen(
+    position: StateFlow<Long>,
     playbackState: PlaybackUiState,
     isFavorite: Boolean,
     isDownloaded: Boolean,
@@ -105,11 +106,12 @@ fun FullPlayerScreen(
     onFindAlternatives: (Track) -> Unit,
     onSetSpeed: (Float) -> Unit,
     onSetSleepTimer: (Int?) -> Unit,
-    onAdjustLyricOffset: (Long) -> Unit,
-    onRetryLyrics: () -> Unit,
+    lyricController: LyricController,
+    onlineLyrics: Boolean,
     onUpdateTrim: (Long, Long) -> Unit,
 ) {
     val track = playbackState.currentTrack ?: return
+    val progressMs by position.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var showLyrics by remember { mutableStateOf(false) }
@@ -156,18 +158,16 @@ fun FullPlayerScreen(
     var isSeeking by remember { mutableStateOf(false) }
     var sliderPos by remember { mutableFloatStateOf(0f) }
     val duration = playbackState.durationMs.coerceAtLeast(1L)
-    val displayPos = if (isSeeking) sliderPos.toLong() else playbackState.positionMs
+    val displayPos = if (isSeeking) sliderPos.toLong() else progressMs
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backgroundBrush)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
-    ) {
+    // An opaque, touch-blocking base keeps the library from showing through the gradient.
+    Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0A0A0C)) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .background(backgroundBrush)
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 8.dp),
         ) {
             // 顶部极简导航栏
@@ -229,9 +229,10 @@ fun FullPlayerScreen(
                 } else {
                     LyricsPanel(
                         playbackState = playbackState,
+                        progressMs = progressMs,
                         onSeekTo = onSeekTo,
-                        onAdjustOffset = onAdjustLyricOffset,
-                        onRetryLyrics = onRetryLyrics,
+                        controller = lyricController,
+                        online = onlineLyrics,
                         onSwitchToCover = { showLyrics = false },
                     )
                 }
@@ -318,7 +319,8 @@ fun FullPlayerScreen(
                     )
                 }
                 IconButton(
-                    onClick = { if (!isDownloaded && downloadTask?.isDownloading != true) onDownloadTrack(track) },
+                    enabled = !track.isLive && !isDownloaded,
+                    onClick = { onDownloadTrack(track) },
                 ) {
                     when {
                         downloadTask?.isDownloading == true -> {
@@ -425,7 +427,7 @@ fun FullPlayerScreen(
                         contentColor = Color(0xFF121216),
                     ),
                 ) {
-                    if (playbackState.isBuffering) {
+                    if (playbackState.isBuffering || playbackState.requestedTrack != null) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(26.dp),
                             strokeWidth = 2.5.dp,
@@ -635,108 +637,5 @@ fun FullPlayerScreen(
                 TextButton(onClick = { showTrimDialog = false }) { Text("取消") }
             },
         )
-    }
-}
-
-@Composable
-private fun LyricsPanel(
-    playbackState: PlaybackUiState,
-    onSeekTo: (Long) -> Unit,
-    onAdjustOffset: (Long) -> Unit,
-    onRetryLyrics: () -> Unit,
-    onSwitchToCover: () -> Unit,
-) {
-    val lyrics = playbackState.lyrics
-    val effectivePos = playbackState.positionMs + playbackState.lyricOffsetMs
-    val activeIndex = remember(lyrics, effectivePos) {
-        lyrics.indexOfLast { it.timeMs <= effectivePos }.coerceAtLeast(0)
-    }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(activeIndex, lyrics.size) {
-        if (lyrics.isNotEmpty() && activeIndex in lyrics.indices) {
-            listState.animateScrollToItem((activeIndex - 2).coerceAtLeast(0))
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        if (playbackState.isLoadingLyrics) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .clickable(onClick = onSwitchToCover),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text("正在匹配歌词...", color = Color(0xFFB4B4BC))
-                }
-            }
-        } else if (lyrics.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .clickable(onClick = onSwitchToCover),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "暂无匹配歌词\n点击空白处返回封面",
-                        color = Color(0xFFB4B4BC),
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    TextButton(onClick = onRetryLyrics) {
-                        Text("重新匹配歌词", color = Color(0xFFFB7185))
-                    }
-                }
-            }
-        } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 80.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                itemsIndexed(lyrics) { index, line ->
-                    val isCurrent = index == activeIndex
-                    Text(
-                        text = line.text,
-                        fontSize = if (isCurrent) 20.sp else 16.sp,
-                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.45f),
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSeekTo(line.timeMs) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = { onAdjustOffset(-500L) }) {
-                    Text("-0.5s", color = Color(0xFFB4B4BC))
-                }
-                Text(
-                    text = "偏移 ${playbackState.lyricOffsetMs / 1000.0}s",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFB4B4BC),
-                )
-                TextButton(onClick = { onAdjustOffset(500L) }) {
-                    Text("+0.5s", color = Color(0xFFB4B4BC))
-                }
-            }
-        }
     }
 }

@@ -11,6 +11,7 @@ import com.teatime.music.source.MusicSource
  * 「搜索 → 歌单 → 悬浮条 → 全屏播放页 / 封面取色 / 滚动歌词 / 裁剪 / 后台通知栏」全链路。
  */
 class SamplePublicSource : MusicSource {
+    override val lyricsOffline = true
     override val id: String = "sample_public"
     override val displayName: String = "内置公开示例源"
     override val description: String = "用于验证播放器核心链路、滚动歌词与后台通知栏的公开测试音源"

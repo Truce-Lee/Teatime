@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.teatime.music.data.network.HttpClientProvider
 import com.teatime.music.domain.model.PlayRepeatMode
+import com.teatime.music.source.engine.CookieGrant
 import com.teatime.music.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -25,7 +26,7 @@ data class UserPreferences(
     val disabledSourceIds: Set<String> = emptySet(),
     val ruleRepoUrls: List<String> = emptyList(),
     val streamCacheLimitMb: Int = 300,
-    val sourceCustomCookies: Map<String, String> = emptyMap(),
+    val sourceCustomCookies: Map<String, CookieGrant> = emptyMap(),
     val autoPlayNextChapter: Boolean = true,
 )
 
@@ -40,7 +41,7 @@ class AppPreferences(private val context: Context) {
         val DISABLED_SOURCES = stringSetPreferencesKey("disabled_source_ids")
         val RULE_REPO_URLS = stringPreferencesKey("rule_repo_urls_json")
         val STREAM_CACHE_LIMIT_MB = intPreferencesKey("stream_cache_limit_mb")
-        val SOURCE_CUSTOM_COOKIES = stringPreferencesKey("source_custom_cookies_json")
+        val SOURCE_CUSTOM_COOKIES = stringPreferencesKey("source_cookie_grants_v2")
         val AUTO_PLAY_NEXT_CHAPTER = booleanPreferencesKey("auto_play_next_chapter")
     }
 
@@ -62,7 +63,7 @@ class AppPreferences(private val context: Context) {
             ?: emptyList()
 
         val customCookies = prefs[Keys.SOURCE_CUSTOM_COOKIES]
-            ?.let { raw -> runCatching { HttpClientProvider.json.decodeFromString<Map<String, String>>(raw) }.getOrNull() }
+            ?.let { raw -> runCatching { HttpClientProvider.json.decodeFromString<Map<String, CookieGrant>>(raw) }.getOrNull() }
             ?: emptyMap()
 
         UserPreferences(
@@ -146,17 +147,20 @@ class AppPreferences(private val context: Context) {
         context.teatimeDataStore.edit { it[Keys.STREAM_CACHE_LIMIT_MB] = limitMb.coerceIn(50, 2048) }
     }
 
-    suspend fun setSourceCustomCookie(sourceId: String, rawCookie: String) {
+    suspend fun removeLegacyCookies() {
+        context.teatimeDataStore.edit { it.remove(stringPreferencesKey("source_custom_cookies_json")) }
+    }
+
+    suspend fun setSourceCustomCookie(sourceId: String, grant: CookieGrant?) {
         context.teatimeDataStore.edit { prefs ->
             val current = prefs[Keys.SOURCE_CUSTOM_COOKIES]
-                ?.let { runCatching { HttpClientProvider.json.decodeFromString<Map<String, String>>(it) }.getOrNull() }
+                ?.let { runCatching { HttpClientProvider.json.decodeFromString<Map<String, CookieGrant>>(it) }.getOrNull() }
                 .orEmpty()
                 .toMutableMap()
-            val trimmed = rawCookie.trim()
-            if (trimmed.isEmpty()) {
+            if (grant == null) {
                 current.remove(sourceId)
             } else {
-                current[sourceId] = trimmed
+                current[sourceId] = grant
             }
             prefs[Keys.SOURCE_CUSTOM_COOKIES] = HttpClientProvider.json.encodeToString(current)
         }

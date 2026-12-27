@@ -34,10 +34,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -51,8 +49,6 @@ import com.teatime.music.source.RegisteredSource
 import com.teatime.music.source.SourceRegistry
 import com.teatime.music.ui.components.CoverArtwork
 import com.teatime.music.ui.components.TrackRowItem
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 
 private val QUICK_SUGGESTIONS = listOf("lofi", "anime", "jazz", "piano", "acoustic")
 
@@ -68,68 +64,43 @@ fun SearchScreen(
     onMoreTrack: (Track) -> Unit,
     onOpenRemotePlaylist: (Playlist) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
+    val model = viewModel { SearchViewModel(sourceRegistry) }
+    val state by model.state.collectAsStateWithLifecycle()
     val keyboardController = LocalSoftwareKeyboardController.current
-    var query by remember { mutableStateOf("") }
-    var selectedSourceId by remember { mutableStateOf<String?>(null) }
-    var selectedCategory by remember { mutableStateOf(SearchCategory.TRACKS) }
-    var hasSearched by remember { mutableStateOf(false) }
-    var isLoading by remember { mutableStateOf(false) }
-    var trackResults by remember { mutableStateOf<List<Track>>(emptyList()) }
-    var playlistResults by remember { mutableStateOf<List<Playlist>>(emptyList()) }
-    var searchErrors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var searchJob by remember { mutableStateOf<Job?>(null) }
+    val query = state.query
+    val selectedSourceId = state.sourceId
+    val selectedCategory = state.category
+    val hasSearched = state.hasSearched
+    val isLoading = state.loading
+    val trackResults = state.tracks
+    val playlistResults = state.playlists
+    val searchErrors = state.errors
 
-    fun executeSearch(keyword: String = query, record: Boolean = false) {
-        val trimmed = keyword.trim()
-        if (trimmed.isEmpty()) {
-            hasSearched = false
-            trackResults = emptyList()
-            playlistResults = emptyList()
-            searchErrors = emptyMap()
-            return
+    fun executeSearch(keyword: String, record: Boolean) {
+        if (record && keyword.isNotBlank()) {
+            keyboardController?.hide()
+            onRecordHistory(keyword.trim())
         }
-        searchJob?.cancel()
-        if (record) keyboardController?.hide()
-        searchJob = scope.launch {
-            hasSearched = true
-            isLoading = true
-            searchErrors = emptyMap()
-            if (record) {
-                onRecordHistory(trimmed)
-            }
-            if (selectedCategory == SearchCategory.TRACKS) {
-                val outcome = sourceRegistry.searchAllTracksWithErrors(trimmed, selectedSourceId)
-                trackResults = outcome.tracks
-                searchErrors = outcome.errors
-            } else {
-                val outcome = sourceRegistry.searchAllPlaylistsWithErrors(trimmed, selectedSourceId)
-                playlistResults = outcome.playlists
-                searchErrors = outcome.errors
-            }
-            isLoading = false
-        }
+        model.search(keyword)
     }
 
-    // 仅在已经输入关键词后切换音源或分类时重搜，避免冷启动空搜浪费 B 站匿名风控配额
-    LaunchedEffect(selectedSourceId, selectedCategory) {
-        if (query.isNotBlank()) {
-            executeSearch(query, record = false)
+    LaunchedEffect(registeredSources) {
+        if (selectedSourceId != null && registeredSources.none { it.enabled && it.source.supportsAudio && it.source.id == selectedSourceId }) {
+            model.filter(null, selectedCategory)
         }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         OutlinedTextField(
             value = query,
-            onValueChange = { query = it },
+            onValueChange = model::edit,
             placeholder = { Text("搜歌名、歌手、电台或外部插件内容...") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = {
-                            query = ""
-                            executeSearch("")
+                            model.edit("")
                         }) {
                             Icon(Icons.Rounded.Clear, contentDescription = "清除")
                         }
@@ -158,13 +129,13 @@ fun SearchScreen(
         ) {
             FilterChip(
                 selected = selectedSourceId == null,
-                onClick = { selectedSourceId = null },
+                onClick = { model.filter(null, selectedCategory) },
                 label = { Text("全部音源") },
             )
-            registeredSources.filter { it.enabled }.forEach { reg ->
+            registeredSources.filter { it.enabled && it.source.supportsAudio }.forEach { reg ->
                 FilterChip(
                     selected = selectedSourceId == reg.source.id,
-                    onClick = { selectedSourceId = reg.source.id },
+                    onClick = { model.filter(reg.source.id, selectedCategory) },
                     label = { Text(reg.source.displayName) },
                 )
             }
@@ -180,7 +151,7 @@ fun SearchScreen(
             listOf(SearchCategory.TRACKS, SearchCategory.PLAYLISTS).forEach { category ->
                 FilterChip(
                     selected = selectedCategory == category,
-                    onClick = { selectedCategory = category },
+                    onClick = { model.filter(selectedSourceId, category) },
                     label = { Text(category.label) },
                 )
             }
@@ -239,7 +210,6 @@ fun SearchScreen(
                             FilterChip(
                                 selected = false,
                                 onClick = {
-                                    query = tag
                                     executeSearch(tag, record = true)
                                 },
                                 label = { Text(tag) },
@@ -259,7 +229,6 @@ fun SearchScreen(
                         FilterChip(
                             selected = false,
                             onClick = {
-                                query = tag
                                 executeSearch(tag, record = true)
                             },
                             label = { Text(tag) },

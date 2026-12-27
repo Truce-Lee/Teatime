@@ -1,8 +1,10 @@
 package com.teatime.music.source.repo
 
+import com.teatime.music.attempt
 import com.teatime.music.data.network.HttpClientProvider
 import com.teatime.music.source.engine.QuickJsMusicSource
 import com.teatime.music.source.engine.SourceRule
+import com.teatime.music.source.engine.limitedText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -57,7 +59,7 @@ class RuleRepositoryClient(
      */
     suspend fun fetchRepositoryIndex(repoUrl: String): Result<RuleRepositoryIndex> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            attempt {
                 val raw = fetchString(repoUrl)
                 val element = HttpClientProvider.json.parseToJsonElement(raw)
                 val baseDir = repoUrl.substringBeforeLast('/') + "/"
@@ -84,7 +86,7 @@ class RuleRepositoryClient(
 
                     is JsonArray -> {
                         val items = element.mapNotNull { itemElem ->
-                            runCatching {
+                            attempt {
                                 val obj = itemElem as JsonObject
                                 if (obj.containsKey("ruleUrl") || obj.containsKey("rule")) {
                                     HttpClientProvider.json
@@ -114,18 +116,16 @@ class RuleRepositoryClient(
      * 安装仓库中的某一条规则（支持内嵌 rule、独立 .json 规则以及独立 .js QuickJS 插件）。
      */
     suspend fun fetchRuleDetail(item: RepoRuleItem): Result<SourceRule> = withContext(Dispatchers.IO) {
-        runCatching {
-            if (item.rule != null) return@runCatching item.rule
-            val url = item.ruleUrl?.takeIf { it.isNotBlank() }
-                ?: error("该条目缺少 ruleUrl 或内嵌规则定义")
-            val raw = fetchString(url)
-            if (item.type.equals("js", ignoreCase = true) ||
-                url.substringBefore('?').endsWith(".js", ignoreCase = true)
-            ) {
-                QuickJsMusicSource.inspectScriptToRule(raw)
-            } else {
-                HttpClientProvider.json.decodeFromString<SourceRule>(raw)
+        attempt {
+            val rule = item.rule ?: run {
+                val url = item.ruleUrl?.takeIf { it.isNotBlank() } ?: error("缺少插件地址")
+                val raw = fetchString(url)
+                if (item.type.equals("js", true) || url.substringBefore('?').endsWith(".js", true)) {
+                    QuickJsMusicSource.inspectScriptToRule(raw)
+                } else HttpClientProvider.json.decodeFromString<SourceRule>(raw)
             }
+            require(rule.id == item.id) { "插件 ID 与仓库清单不一致" }
+            rule
         }
     }
 
@@ -133,14 +133,14 @@ class RuleRepositoryClient(
      * 直接从任意 URL 导入一条或多条规则/插件（支持 .js 脚本、单对象/数组 JSON、仓库 index.json 或 RSS Feed）。
      */
     suspend fun importRulesFromUrl(url: String): Result<List<SourceRule>> = withContext(Dispatchers.IO) {
-        runCatching {
+        attempt {
             val trimmed = url.trim()
             val cleanPath = trimmed.substringBefore('?')
 
             // 1. 直接指向 .js 外部插件文件
             if (cleanPath.endsWith(".js", ignoreCase = true)) {
                 val script = fetchString(trimmed)
-                return@runCatching listOf(QuickJsMusicSource.inspectScriptToRule(script))
+                return@attempt listOf(QuickJsMusicSource.inspectScriptToRule(script))
             }
 
             // 2. RSS / XML 播客地址，自动包装为 RSS 规则源
@@ -157,7 +157,7 @@ class RuleRepositoryClient(
                         .orEmpty()
                         .ifBlank { "RSS 音频订阅" }
                     val id = "rss_${trimmed.hashCode().toUInt()}"
-                    return@runCatching listOf(
+                    return@attempt listOf(
                         SourceRule(
                             id = id,
                             name = title,
@@ -171,8 +171,8 @@ class RuleRepositoryClient(
             }
 
             val index = fetchRepositoryIndex(trimmed).getOrThrow()
-            index.rules.mapNotNull { item ->
-                fetchRuleDetail(item).getOrNull()
+            index.rules.map { item ->
+                fetchRuleDetail(item).getOrThrow()
             }.also { list ->
                 if (list.isEmpty()) error("未从该链接解析出有效规则")
             }
@@ -186,7 +186,7 @@ class RuleRepositoryClient(
             .build()
         okHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code}: $url")
-            return resp.body?.string().orEmpty()
+            return resp.body?.limitedText().orEmpty()
         }
     }
 

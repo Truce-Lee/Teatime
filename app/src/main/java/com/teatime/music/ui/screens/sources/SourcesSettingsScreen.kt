@@ -43,8 +43,10 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.teatime.music.BuildConfig
+import com.teatime.music.source.MusicSource
 import com.teatime.music.source.RegisteredSource
 import com.teatime.music.source.SourceTestResult
+import com.teatime.music.source.engine.CookieGrant
 import com.teatime.music.ui.components.TeatimeIcons
 import com.teatime.music.ui.components.formatBytes
 import com.teatime.music.ui.theme.AppThemeMode
@@ -134,11 +136,11 @@ fun SourcesSettingsScreen(
     dynamicPlayerColor: Boolean,
     enableOnlineLyrics: Boolean,
     onOpenRuleRepo: () -> Unit,
-    onSaveSourceCookie: (String, String) -> Unit,
+    onSaveSourceCookie: (MusicSource, CookieGrant?) -> Unit,
     onToggleSource: (String, Boolean) -> Unit,
     onDeleteCustomRule: (String) -> Unit,
     onTestSource: suspend (String) -> SourceTestResult,
-    onImportRuleJson: (String) -> String?,
+    onImportRuleJson: suspend (String) -> String?,
     onImportJsPlugin: suspend (String) -> Result<String>,
     onImportRulesFromUrl: suspend (String) -> Result<Int>,
     onChangeThemeMode: (AppThemeMode) -> Unit,
@@ -163,7 +165,6 @@ fun SourcesSettingsScreen(
     var isImporting by remember { mutableStateOf(false) }
 
     var editingCookieSource by remember { mutableStateOf<RegisteredSource?>(null) }
-    var cookieInput by remember { mutableStateOf("") }
 
     var exportedBackupText by remember { mutableStateOf<String?>(null) }
     var showImportBackupDialog by remember { mutableStateOf(false) }
@@ -262,7 +263,7 @@ fun SourcesSettingsScreen(
                                         shape = RoundedCornerShape(4.dp),
                                     ) {
                                         Text(
-                                            text = reg.ruleType.uppercase(),
+                                            text = if (!reg.source.supportsAudio) "歌词" else reg.ruleType.uppercase(),
                                             style = MaterialTheme.typography.labelSmall,
                                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                         )
@@ -278,7 +279,6 @@ fun SourcesSettingsScreen(
                         }
                         if (reg.isCustomRule) {
                             IconButton(onClick = {
-                                cookieInput = ""
                                 editingCookieSource = reg
                             }) {
                                 Icon(
@@ -393,9 +393,9 @@ fun SourcesSettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("公共歌词自动匹配 (LRCLIB)", style = MaterialTheme.typography.titleMedium)
+                            Text("在线歌词匹配", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "当音源无歌词时，自动按歌名与歌手匹配同步 LRC 歌词",
+                                text = "允许音源获取歌词，并向 LRCLIB 和已启用的歌词插件发送曲目信息。关闭后仍可使用本地歌词和缓存。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -650,12 +650,14 @@ fun SourcesSettingsScreen(
                             }
 
                             ImportSourceMode.JSON_RULE -> {
-                                val err = onImportRuleJson(ruleJsonInput)
-                                if (err == null) {
-                                    ruleJsonInput = ""
-                                    showImportRuleDialog = false
-                                } else {
-                                    importRuleError = err
+                                isImporting = true
+                                scope.launch {
+                                    val err = onImportRuleJson(ruleJsonInput)
+                                    isImporting = false
+                                    if (err == null) {
+                                        ruleJsonInput = ""
+                                        showImportRuleDialog = false
+                                    } else importRuleError = err
                                 }
                             }
                         }
@@ -678,50 +680,8 @@ fun SourcesSettingsScreen(
     }
 
     editingCookieSource?.let { reg ->
-        val hasExisting = reg.source.id in configuredCookieSourceIds
-        AlertDialog(
-            onDismissRequest = { editingCookieSource = null },
-            title = { Text("配置「${reg.source.displayName}」本地 Cookie") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "可选功能：仅保存在本机 DataStore，不会上传到任何第三方服务器，仅注入该插件发出的请求中。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = cookieInput,
-                        onValueChange = { cookieInput = it },
-                        placeholder = { Text("key1=value1; key2=value2;") },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(140.dp),
-                        textStyle = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onSaveSourceCookie(reg.source.id, cookieInput)
-                        editingCookieSource = null
-                    }
-                ) { Text("保存生效") }
-            },
-            dismissButton = {
-                Row {
-                    if (hasExisting) {
-                        TextButton(
-                            onClick = {
-                                onSaveSourceCookie(reg.source.id, "")
-                                editingCookieSource = null
-                            }
-                        ) { Text("清除", color = MaterialTheme.colorScheme.error) }
-                    }
-                    TextButton(onClick = { editingCookieSource = null }) { Text("取消") }
-                }
-            },
-        )
+        CookieDialog(reg.source, reg.source.id in configuredCookieSourceIds,
+            onSaveSourceCookie, onDismiss = { editingCookieSource = null })
     }
 
     exportedBackupText?.let { jsonText ->

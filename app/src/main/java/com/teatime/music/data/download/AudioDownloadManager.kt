@@ -1,24 +1,30 @@
 package com.teatime.music.data.download
 
 import android.content.Context
+import com.teatime.music.attempt
 import com.teatime.music.data.network.HttpClientProvider
 import com.teatime.music.data.repository.LibraryRepository
 import com.teatime.music.domain.model.Track
 import com.teatime.music.source.SourceRegistry
 import com.teatime.music.source.impl.LocalDeviceSource
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.Request
-import java.io.File
-import java.io.FileOutputStream
-import java.security.MessageDigest
 
 data class DownloadTaskState(
     val trackUid: String,
@@ -33,165 +39,135 @@ data class DownloadTaskState(
  * 下载完成后持久化路径到 Room；播放时优先读取本地离线文件，实现断网零流量秒播。
  */
 class AudioDownloadManager(
-    private val context: Context,
+    context: Context,
     private val sourceRegistry: SourceRegistry,
     private val libraryRepository: LibraryRepository,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val downloadsDir: File
-        get() = File(context.filesDir, "offline_downloads").apply {
-            if (!exists()) mkdirs()
-        }
-
+    private val files = OfflineFiles(context.filesDir)
     private val _tasks = MutableStateFlow<Map<String, DownloadTaskState>>(emptyMap())
     val tasks: StateFlow<Map<String, DownloadTaskState>> = _tasks.asStateFlow()
+    private val lifecycle = Mutex()
+    private val active = mutableMapOf<String, Transfer>()
 
-    fun isTrackDownloaded(track: Track): Boolean {
-        val path = track.localFilePath ?: return false
-        return File(path).exists()
+    init {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            lifecycle.withLock {
+                withContext(Dispatchers.IO) {
+                    attempt {
+                        files.directory.listFiles()?.filter { it.extension == "part" }?.forEach { it.delete() }
+                        for (track in libraryRepository.getAllDownloadedTracksOnce()) {
+                            if (files.existing(track) == null) libraryRepository.clearDownloadRecord(track.uid)
+                        }
+                    }.onFailure { android.util.Log.w("OfflineFiles", "下载目录检查失败", it) }
+                }
+            }
+        }
+    }
+
+    private class Transfer {
+        lateinit var job: Job
+        @Volatile var call: Call? = null
+        fun cancel() {
+            job.cancel()
+            call?.cancel()
+        }
     }
 
     fun startDownload(track: Track, onResult: (Result<String>) -> Unit = {}) {
-        if (track.sourceId == LocalDeviceSource.SOURCE_ID) {
-            onResult(Result.failure(IllegalArgumentException("该曲目已是本机本地音频，无需重复下载")))
+        if (track.isLive || track.sourceId == LocalDeviceSource.SOURCE_ID) {
+            onResult(Result.failure(IllegalArgumentException("直播或本机音频不支持离线下载")))
             return
         }
-        if (_tasks.value[track.uid]?.isDownloading == true) return
-
-        _tasks.update {
-            it + (track.uid to DownloadTaskState(trackUid = track.uid, progress = 0f, isDownloading = true))
-        }
-
         scope.launch {
-            val result = runCatching {
-                val resolved = sourceRegistry.resolveStreamWithFallback(track).getOrThrow()
-                val (_, stream) = resolved
-
-                if (stream.url.contains(".m3u8", ignoreCase = true) ||
-                    stream.mimeType?.contains("mpegurl", ignoreCase = true) == true
-                ) {
-                    error("暂不支持 HLS (.m3u8) 切片流离线下载")
+            val transfer = Transfer()
+            lifecycle.withLock {
+                if (track.uid in active) return@launch
+                transfer.job = scope.launch(start = CoroutineStart.LAZY) {
+                    val result = attempt { download(track, transfer) }
+                    withContext(Dispatchers.Main.immediate) { onResult(result) }
                 }
-
-                val ext = inferExtension(stream.url, stream.mimeType)
-                val safeName = sha1Short(track.uid)
-                val partFile = File(downloadsDir, "$safeName.$ext.part")
-                val finalFile = File(downloadsDir, "$safeName.$ext")
-
-                val request = Request.Builder()
-                    .url(stream.url)
-                    .apply {
-                        stream.headers.forEach { (k, v) -> header(k, v) }
-                    }
-                    .build()
-
-                HttpClientProvider.client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) error("下载失败 HTTP ${response.code}")
-                    val body = response.body ?: error("响应体为空")
-                    val totalBytes = body.contentLength()
-                    var downloadedBytes = 0L
-                    var lastReportTime = 0L
-
-                    body.byteStream().use { input ->
-                        FileOutputStream(partFile).use { output ->
-                            val buffer = ByteArray(16 * 1024)
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                downloadedBytes += read
-
-                                val now = System.currentTimeMillis()
-                                if (now - lastReportTime >= 150L) {
-                                    lastReportTime = now
-                                    val progress = if (totalBytes > 0L) {
-                                        (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                                    } else {
-                                        -1f
-                                    }
-                                    _tasks.update { current ->
-                                        current + (track.uid to DownloadTaskState(
-                                            trackUid = track.uid,
-                                            progress = progress,
-                                            isDownloading = true,
-                                        ))
-                                    }
-                                }
-                            }
-                            output.flush()
+                active[track.uid] = transfer
+                report(track, 0f)
+                transfer.job.invokeOnCompletion {
+                    scope.launch {
+                        lifecycle.withLock {
+                            if (active.remove(track.uid, transfer)) _tasks.update { it - track.uid }
                         }
                     }
-
-                    if (finalFile.exists()) finalFile.delete()
-                    if (!partFile.renameTo(finalFile)) {
-                        partFile.copyTo(finalFile, overwrite = true)
-                        partFile.delete()
-                    }
-
-                    val finalSize = finalFile.length()
-                    libraryRepository.saveDownloadRecord(track, finalFile.absolutePath, finalSize)
-                    "已离线下载：${track.title}"
                 }
-            }
-
-            _tasks.update { current ->
-                if (result.isSuccess) {
-                    current - track.uid
-                } else {
-                    current + (track.uid to DownloadTaskState(
-                        trackUid = track.uid,
-                        progress = 0f,
-                        isDownloading = false,
-                        error = result.exceptionOrNull()?.localizedMessage,
-                    ))
-                }
-            }
-
-            withContext(Dispatchers.Main.immediate) {
-                onResult(result)
+                transfer.job.start()
             }
         }
+    }
+
+    fun cancelDownload(uid: String) {
+        scope.launch { lifecycle.withLock { active[uid]?.cancel() } }
+    }
+
+    private fun report(track: Track, progress: Float) {
+        _tasks.update { it + (track.uid to DownloadTaskState(track.uid, progress, isDownloading = true)) }
+    }
+
+    private suspend fun download(track: Track, transfer: Transfer): String {
+        val stream = sourceRegistry.resolveOriginal(track).getOrThrow()
+        require(!stream.isAdaptive) { "暂不支持分段流离线下载" }
+        val target = files.destination(track, stream)
+        val request = Request.Builder().url(stream.url).apply {
+            stream.headers.forEach { (key, value) -> header(key, value) }
+            sourceRegistry.getSource(track.sourceId)?.authorizedHeaders(stream.url)?.forEach { (key, value) -> header(key, value) }
+        }.build()
+        val call = HttpClientProvider.client.newCall(request)
+        call.timeout().timeout(15, TimeUnit.MINUTES)
+        transfer.call = call
+        transfer.job.ensureActive()
+        call.execute().use { response ->
+            check(response.isSuccessful) { "下载失败 HTTP ${response.code}" }
+            val body = response.body ?: error("响应体为空")
+            val type = body.contentType()?.toString().orEmpty()
+            check(!stream.copy(mimeType = type).isAdaptive && !type.startsWith("text/") &&
+                !type.contains("json") && response.header("icy-name") == null) { "不是可下载的音频文件" }
+            val total = body.contentLength()
+            var lastReport = 0L
+            files.publish(target) { temp ->
+                temp.outputStream().use { output ->
+                    copyLimited(body.byteStream(), output, total) { size ->
+                        transfer.job.ensureActive()
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport >= 150) {
+                            report(track, if (total > 0) size.toFloat() / total else -1f)
+                            lastReport = now
+                        }
+                    }
+                }
+                transfer.job.ensureActive()
+            }
+        }
+        libraryRepository.saveDownloadRecord(track, target.absolutePath, target.length())
+        return "已离线下载：${track.title}"
     }
 
     suspend fun deleteDownload(track: Track) = withContext(Dispatchers.IO) {
-        val saved = libraryRepository.getSavedTrackOrOriginal(track)
-        saved.localFilePath?.let { path ->
-            runCatching { File(path).delete() }
+        lifecycle.withLock {
+            active[track.uid]?.let { it.cancel(); it.job.join() }
+            val saved = libraryRepository.getSavedTrackOrOriginal(track)
+            files.existing(saved)?.let { check(it.delete() || !it.exists()) { "无法删除文件" } }
+            libraryRepository.clearDownloadRecord(track.uid)
         }
-        libraryRepository.clearDownloadRecord(track.uid)
     }
 
     suspend fun clearAllDownloads() = withContext(Dispatchers.IO) {
-        val all = libraryRepository.getAllDownloadedTracksOnce()
-        all.forEach { track ->
-            track.localFilePath?.let { path -> runCatching { File(path).delete() } }
+        lifecycle.withLock {
+            active.values.forEach { it.cancel() }
+            active.values.map { it.job }.joinAll()
+            files.directory.listFiles()?.filter { it.isFile }?.forEach {
+                check(it.delete() || !it.exists()) { "无法删除文件" }
+            }
+            libraryRepository.clearAllDownloadRecords()
         }
-        runCatching { downloadsDir.listFiles()?.forEach { it.delete() } }
-        libraryRepository.clearAllDownloadRecords()
     }
 
     suspend fun getTotalDownloadedBytes(): Long = withContext(Dispatchers.IO) {
-        if (!downloadsDir.exists()) return@withContext 0L
-        downloadsDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }
-            ?.sumOf { it.length() }
-            ?: 0L
-    }
-
-    private fun inferExtension(url: String, mimeType: String?): String {
-        val cleanPath = url.substringBefore('?').lowercase()
-        val mime = mimeType?.lowercase().orEmpty()
-        return when {
-            mime.contains("flac") || cleanPath.endsWith(".flac") -> "flac"
-            mime.contains("mpeg") || cleanPath.endsWith(".mp3") -> "mp3"
-            mime.contains("ogg") || cleanPath.endsWith(".ogg") -> "ogg"
-            mime.contains("wav") || cleanPath.endsWith(".wav") -> "wav"
-            cleanPath.endsWith(".m4s") || cleanPath.endsWith(".m4a") || mime.contains("mp4") -> "m4a"
-            else -> "audio"
-        }
-    }
-
-    private fun sha1Short(input: String): String {
-        val bytes = MessageDigest.getInstance("SHA-1").digest(input.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }.take(20)
+        files.directory.listFiles()?.filter { it.isFile && it.extension != "part" }?.sumOf { it.length() } ?: 0L
     }
 }

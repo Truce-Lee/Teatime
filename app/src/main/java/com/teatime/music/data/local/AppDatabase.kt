@@ -238,19 +238,32 @@ interface LibraryDao {
         PlaylistEntity::class,
         PlaylistTrackCrossRef::class,
         SourceRuleEntity::class,
+        LyricEntity::class,
+        LyricTiming::class,
     ],
-    version = 2,
-    exportSchema = false,
+    version = 3,
+    exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
+    abstract fun lyricDao(): LyricDao
     abstract fun libraryDao(): LibraryDao
 
     companion object {
-        private val MIGRATION_1_2 = object : Migration(1, 2) {
+        internal val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE tracks ADD COLUMN localFilePath TEXT")
                 db.execSQL("ALTER TABLE tracks ADD COLUMN fileSizeBytes INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE tracks ADD COLUMN downloadedAt INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        internal val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""CREATE TABLE lyrics (uid TEXT NOT NULL, manual INTEGER NOT NULL,
+                    origin TEXT NOT NULL, raw TEXT NOT NULL, instrumental INTEGER NOT NULL,
+                    clipRelative INTEGER NOT NULL, savedAt INTEGER NOT NULL, PRIMARY KEY(uid, manual))""")
+                db.execSQL("""CREATE TABLE lyric_timing (uid TEXT NOT NULL PRIMARY KEY,
+                    offsetMs INTEGER NOT NULL, clipRelative INTEGER)""")
             }
         }
 
@@ -259,7 +272,7 @@ abstract class AppDatabase : RoomDatabase() {
             AppDatabase::class.java,
             "teatime_music.db",
         )
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
             .build()
     }
 }

@@ -46,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.teatime.music.attempt
 import com.teatime.music.source.engine.SourceRule
 import com.teatime.music.source.repo.RepoRuleItem
 import com.teatime.music.source.repo.RuleRepositoryClient
@@ -67,7 +68,7 @@ fun RuleRepoScreen(
     onBack: () -> Unit,
     onAddRepoUrl: (String) -> Unit,
     onRemoveRepoUrl: (String) -> Unit,
-    onInstallRule: (SourceRule) -> Unit,
+    onInstallRule: suspend (SourceRule) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var selectedRepoUrl by remember(repoUrls) { mutableStateOf(repoUrls.firstOrNull()) }
@@ -248,8 +249,9 @@ fun RuleRepoScreen(
                             onInstall = {
                                 installingId = item.id
                                 scope.launch {
-                                    val detail = repoClient.fetchRuleDetail(item)
-                                    detail.getOrNull()?.let(onInstallRule)
+                                    val detail = attempt {
+                                        onInstallRule(repoClient.fetchRuleDetail(item).getOrThrow())
+                                    }
                                     detail.exceptionOrNull()?.let { err ->
                                         errorMessage = "安装失败：${err.localizedMessage}"
                                     }

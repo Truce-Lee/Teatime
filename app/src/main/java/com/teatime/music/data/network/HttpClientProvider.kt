@@ -17,5 +17,13 @@ object HttpClientProvider {
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
+        .addNetworkInterceptor { chain ->
+            val initial = chain.call().request().url
+            val request = chain.request()
+            val target = request.url
+            val sameOrigin = initial.host == target.host && initial.scheme == target.scheme && initial.port == target.port
+            chain.proceed(if (sameOrigin) request else request.newBuilder()
+                .removeHeader("Cookie").removeHeader("Authorization").build())
+        }
         .build()
 }

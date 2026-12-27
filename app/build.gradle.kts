@@ -7,6 +7,10 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+ksp {
+    arg("room.schemaLocation", file("schemas").absolutePath)
+}
+
 android {
     namespace = "com.teatime.music"
     compileSdk = 36
@@ -14,9 +18,10 @@ android {
     defaultConfig {
         applicationId = "com.teatime.music"
         minSdk = 26
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.3.0"
+        versionCode = 5
+        versionName = "0.4.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -60,7 +65,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -94,7 +99,28 @@ android {
     }
 }
 
+// A release artifact must never silently fall back to the debug certificate.
+if (android.signingConfigs.findByName("release") == null) {
+    val requireSigning = tasks.register("requireReleaseSigning") {
+        doLast { error("Release requires a keystore. Configure keystore.properties or TEATIME_* credentials.") }
+    }
+    tasks.matching { it.name == "packageRelease" || it.name == "packageReleaseBundle" }.configureEach {
+        dependsOn(requireSigning)
+    }
+}
+
+// Kotlin 2.x already contains both legacy JDK compatibility artifacts.
+configurations.configureEach {
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk7")
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
+}
+
 dependencies {
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)

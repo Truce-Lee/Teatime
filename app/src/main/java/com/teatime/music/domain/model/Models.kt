@@ -17,6 +17,7 @@ data class Track(
     val fileSizeBytes: Long = 0L,
     val extras: Map<String, String> = emptyMap(),
 ) {
+    val isLive: Boolean get() = sourceId == "radio_browser" || extras["isLive"].toBoolean()
     val uid: String get() = "$sourceId:$trackId"
 }
 
@@ -38,7 +39,13 @@ data class AudioStream(
     val mimeType: String? = null,
     val bitrateKbps: Int? = null,
     val expiresAtMs: Long? = null,
-)
+) {
+    val isAdaptive: Boolean get() {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        val type = mimeType.orEmpty().lowercase()
+        return path.endsWith(".m3u8") || path.endsWith(".mpd") || "mpegurl" in type || "dash+xml" in type
+    }
+}
 
 enum class SearchCategory(val label: String) {
     TRACKS("单曲"),
@@ -50,35 +57,4 @@ enum class PlayRepeatMode(val label: String) {
     LIST_LOOP("列表循环"),
     SINGLE_LOOP("单曲循环"),
     SHUFFLE("随机播放"),
-}
-
-data class LyricLine(
-    val timeMs: Long,
-    val text: String,
-)
-
-object LrcParser {
-    private val lineRegex = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?](.*)""")
-
-    fun parse(rawLrc: String?): List<LyricLine> {
-        if (rawLrc.isNullOrBlank()) return emptyList()
-        return rawLrc.lineSequence()
-            .mapNotNull { line ->
-                val match = lineRegex.matchEntire(line.trim()) ?: return@mapNotNull null
-                val min = match.groupValues[1].toLongOrNull() ?: 0L
-                val sec = match.groupValues[2].toLongOrNull() ?: 0L
-                val fracRaw = match.groupValues[3]
-                val millis = when (fracRaw.length) {
-                    1 -> (fracRaw.toLongOrNull() ?: 0L) * 100
-                    2 -> (fracRaw.toLongOrNull() ?: 0L) * 10
-                    3 -> fracRaw.toLongOrNull() ?: 0L
-                    else -> 0L
-                }
-                val text = match.groupValues[4].trim()
-                if (text.isEmpty()) return@mapNotNull null
-                LyricLine(timeMs = (min * 60 + sec) * 1000 + millis, text = text)
-            }
-            .sortedBy { it.timeMs }
-            .toList()
-    }
 }

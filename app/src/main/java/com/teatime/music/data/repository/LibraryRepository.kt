@@ -1,5 +1,8 @@
 package com.teatime.music.data.repository
 
+import androidx.room.withTransaction
+import com.teatime.music.attempt
+import com.teatime.music.data.local.AppDatabase
 import com.teatime.music.data.local.LibraryDao
 import com.teatime.music.data.local.PlaylistEntity
 import com.teatime.music.data.local.PlaylistTrackCrossRef
@@ -10,30 +13,15 @@ import com.teatime.music.data.network.HttpClientProvider
 import com.teatime.music.domain.model.Playlist
 import com.teatime.music.domain.model.Track
 import com.teatime.music.source.engine.SourceRule
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.Serializable
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
-import java.util.UUID
 
-@Serializable
-data class PlaylistBackupItem(
-    val id: String,
-    val name: String,
-    val description: String = "",
-    val tracks: List<Track> = emptyList(),
-)
-
-@Serializable
-data class LibraryBackup(
-    val version: Int = 1,
-    val favorites: List<Track> = emptyList(),
-    val playlists: List<PlaylistBackupItem> = emptyList(),
-)
-
-class LibraryRepository(
-    private val dao: LibraryDao,
-) {
+class LibraryRepository(private val database: AppDatabase) {
+    private val dao = database.libraryDao()
     val favorites: Flow<List<Track>> = dao.observeFavorites().map { list -> list.map { it.toDomain() } }
 
     val recentPlayed: Flow<List<Track>> = dao.observeRecentPlayed().map { list -> list.map { it.toDomain() } }
@@ -68,7 +56,7 @@ class LibraryRepository(
         return existing?.toDomain() ?: track
     }
 
-    suspend fun toggleFavorite(track: Track): Boolean {
+    suspend fun toggleFavorite(track: Track): Boolean = database.withTransaction {
         val existing = dao.getTrackByUid(track.uid)
         val nextFav = !(existing?.isFavorite ?: false)
         if (existing == null) {
@@ -76,10 +64,10 @@ class LibraryRepository(
         } else {
             dao.updateFavorite(track.uid, nextFav)
         }
-        return nextFav
+        nextFav
     }
 
-    suspend fun recordPlayed(track: Track) {
+    suspend fun recordPlayed(track: Track) = database.withTransaction {
         val now = System.currentTimeMillis()
         val existing = dao.getTrackByUid(track.uid)
         if (existing == null) {
@@ -89,7 +77,7 @@ class LibraryRepository(
         }
     }
 
-    suspend fun updateTrim(track: Track, startMs: Long, endMs: Long) {
+    suspend fun updateTrim(track: Track, startMs: Long, endMs: Long) = database.withTransaction {
         val existing = dao.getTrackByUid(track.uid)
         if (existing == null) {
             dao.upsertTrack(
@@ -114,12 +102,12 @@ class LibraryRepository(
         }
     }
 
-    suspend fun deletePlaylist(playlistId: String) {
+    suspend fun deletePlaylist(playlistId: String) = database.withTransaction {
         dao.clearPlaylistTracks(playlistId)
         dao.deletePlaylist(playlistId)
     }
 
-    suspend fun addTrackToPlaylist(playlistId: String, track: Track) {
+    suspend fun addTrackToPlaylist(playlistId: String, track: Track) = database.withTransaction {
         val existing = dao.getTrackByUid(track.uid)
         if (existing == null) {
             dao.upsertTrack(track.toEntity())
@@ -145,7 +133,7 @@ class LibraryRepository(
         dao.deleteSourceRule(ruleId)
     }
 
-    suspend fun saveDownloadRecord(track: Track, localFilePath: String, fileSizeBytes: Long) {
+    suspend fun saveDownloadRecord(track: Track, localFilePath: String, fileSizeBytes: Long) = database.withTransaction {
         val now = System.currentTimeMillis()
         val existing = dao.getTrackByUid(track.uid)
         if (existing == null) {
@@ -172,49 +160,33 @@ class LibraryRepository(
         dao.clearAllDownloadInfo()
     }
 
-    /** 导出收藏与所有自建歌单为可读 JSON，方便备份与迁移 */
-    suspend fun exportBackupJson(): String {
-        val favs = dao.getFavoritesOnce().map { it.toDomain() }
-        val pls = dao.getAllPlaylistsOnce().map { pl ->
-            val tracks = dao.getTracksInPlaylistOnce(pl.id).map { it.toDomain() }
-            PlaylistBackupItem(
-                id = pl.id,
-                name = pl.name,
-                description = pl.description,
-                tracks = tracks,
-            )
-        }
-        return HttpClientProvider.json.encodeToString(
-            LibraryBackup(favorites = favs, playlists = pls)
-        )
+    suspend fun exportBackupJson(): String = withContext(Dispatchers.Default) {
+        database.withTransaction {
+            val favs = dao.getFavoritesOnce().map { it.toDomain().backup() }
+            val playlists = dao.getAllPlaylistsOnce().map { pl ->
+                val tracks = dao.getTracksInPlaylistOnce(pl.id).map { it.toDomain().backup() }
+                PlaylistBackupItem(pl.id, pl.name, pl.description, tracks)
+            }
+            LibraryBackup(favorites = favs, playlists = playlists)
+        }.encode()
     }
 
-    /** 从备份 JSON 恢复收藏与歌单（幂等合并） */
-    suspend fun importBackupJson(rawJson: String): Result<String> = runCatching {
-        val backup = HttpClientProvider.json.decodeFromString<LibraryBackup>(rawJson)
-        backup.favorites.forEach { track ->
-            val existing = dao.getTrackByUid(track.uid)
-            if (existing == null) {
-                dao.upsertTrack(track.toEntity(isFavorite = true))
-            } else {
-                dao.updateFavorite(track.uid, true)
+    suspend fun importBackupJson(rawJson: String): Result<String> = attempt {
+        val backup = withContext(Dispatchers.Default) { LibraryBackup.decode(rawJson) }
+        database.withTransaction {
+            backup.favorites.forEach { item ->
+                val track = item.restore()
+                if (dao.getTrackByUid(track.uid) == null) dao.upsertTrack(track.toEntity(isFavorite = true))
+                else dao.updateFavorite(track.uid, true)
             }
-        }
-        backup.playlists.forEach { pl ->
-            dao.upsertPlaylist(
-                PlaylistEntity(
-                    id = pl.id.ifBlank { "pl_${UUID.randomUUID().toString().take(8)}" },
-                    name = pl.name.ifBlank { "导入歌单" },
-                    description = pl.description,
-                )
-            )
-            pl.tracks.forEach { track ->
-                if (dao.getTrackByUid(track.uid) == null) {
-                    dao.upsertTrack(track.toEntity())
+            val now = System.currentTimeMillis()
+            backup.playlists.forEach { pl ->
+                dao.upsertPlaylist(PlaylistEntity(id = pl.id, name = pl.name, description = pl.description))
+                pl.tracks.forEachIndexed { index, item ->
+                    val track = item.restore()
+                    if (dao.getTrackByUid(track.uid) == null) dao.upsertTrack(track.toEntity())
+                    dao.addTrackToPlaylist(PlaylistTrackCrossRef(pl.id, track.uid, addedAt = now - index))
                 }
-                dao.addTrackToPlaylist(
-                    PlaylistTrackCrossRef(playlistId = pl.id, trackUid = track.uid)
-                )
             }
         }
         "已导入 ${backup.favorites.size} 首收藏与 ${backup.playlists.size} 个歌单"

@@ -4,14 +4,15 @@ import com.teatime.music.domain.model.AudioStream
 import com.teatime.music.domain.model.Playlist
 import com.teatime.music.domain.model.Track
 import com.teatime.music.source.MusicSource
+import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
-import java.net.URLEncoder
 
 /**
  * 声明式外部音源规则与脚本插件载体（类 Kazumi 壳与源分离架构）
@@ -41,6 +42,8 @@ data class SourceRule(
     val audioUrlSelector: String = "audio source[src], audio[src]",
     val referer: String = "",
     val userAgent: String = DEFAULT_UA,
+    val supportsAudio: Boolean = true,
+    val supportsLyrics: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_UA =
@@ -49,27 +52,31 @@ data class SourceRule(
 
     fun toMusicSource(
         okHttpClient: OkHttpClient,
-        customHeadersProvider: () -> Map<String, String> = { emptyMap() },
+        grant: () -> CookieGrant? = { null },
     ): MusicSource = if (type.equals("js", ignoreCase = true)) {
         QuickJsMusicSource(
             rule = this,
             baseHttpClient = okHttpClient,
-            customHeadersProvider = customHeadersProvider,
+            grant = grant,
         )
     } else {
         RuleBasedMusicSource(
             rule = this,
             okHttpClient = okHttpClient,
-            customHeadersProvider = customHeadersProvider,
+            grant = grant,
         )
     }
 }
 
 class RuleBasedMusicSource(
     val rule: SourceRule,
-    private val okHttpClient: OkHttpClient,
-    private val customHeadersProvider: () -> Map<String, String> = { emptyMap() },
+    okHttpClient: OkHttpClient,
+    grant: () -> CookieGrant? = { null },
 ) : MusicSource {
+
+    private val cookies = PluginCookies(grant)
+    private val client = okHttpClient.newBuilder().cookieJar(cookies).build()
+    fun clearSession() = cookies.clear()
 
     override val id: String = rule.id
     override val displayName: String = rule.name
@@ -182,7 +189,7 @@ class RuleBasedMusicSource(
     override suspend fun resolveStream(track: Track): AudioStream = withContext(Dispatchers.IO) {
         val directAudio = track.extras["audioUrl"]
         if (!directAudio.isNullOrBlank()) {
-            return@withContext AudioStream(url = directAudio, headers = defaultHeaders())
+            return@withContext stream(directAudio)
         }
 
         val targetUrl = track.extras["pageUrl"] ?: track.trackId
@@ -192,7 +199,7 @@ class RuleBasedMusicSource(
             targetUrl.endsWith(".ogg", true) ||
             targetUrl.endsWith(".m3u8", true)
         ) {
-            return@withContext AudioStream(url = targetUrl, headers = defaultHeaders())
+            return@withContext stream(targetUrl)
         }
 
         val html = fetchText(targetUrl)
@@ -201,8 +208,12 @@ class RuleBasedMusicSource(
             ?.ifBlank { doc.selectFirst(rule.audioUrlSelector)?.attr("src") }
             ?: error("规则 [${rule.name}] 未能在页面中解析到音频地址")
 
-        AudioStream(url = audioUrl, headers = defaultHeaders())
+        stream(audioUrl)
     }
+
+    override fun authorizedHeaders(url: String) = cookies.authorizedHeaders(url)
+
+    private fun stream(url: String) = AudioStream(url.toHttpUrl().toString(), defaultHeaders())
 
     private fun fetchText(url: String): String {
         val request = Request.Builder()
@@ -211,9 +222,9 @@ class RuleBasedMusicSource(
                 defaultHeaders().forEach { (k, v) -> header(k, v) }
             }
             .build()
-        okHttpClient.newCall(request).execute().use { response ->
+        client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("HTTP ${response.code}: $url")
-            return response.body?.string().orEmpty()
+            return response.body?.limitedText().orEmpty()
         }
     }
 
@@ -223,9 +234,6 @@ class RuleBasedMusicSource(
             put("Referer", rule.referer)
         } else if (rule.baseUrl.isNotBlank()) {
             put("Referer", rule.baseUrl)
-        }
-        customHeadersProvider().forEach { (k, v) ->
-            if (v.isNotBlank()) put(k, v)
         }
     }
 

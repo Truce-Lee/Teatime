@@ -49,12 +49,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.teatime.music.data.download.DownloadTaskState
 import com.teatime.music.domain.model.Playlist
 import com.teatime.music.domain.model.Track
 import com.teatime.music.player.PlaybackUiState
 import java.util.Locale
+import kotlinx.coroutines.flow.StateFlow
 
 fun formatDuration(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
@@ -79,8 +81,8 @@ fun formatBytes(bytes: Long): String {
 fun CoverArtwork(
     url: String?,
     size: Dp,
-    cornerRadius: Dp = 10.dp,
     modifier: Modifier = Modifier,
+    cornerRadius: Dp = 10.dp,
 ) {
     Box(
         modifier = modifier
@@ -111,11 +113,11 @@ fun CoverArtwork(
 fun TrackRowItem(
     track: Track,
     isCurrent: Boolean,
-    sourceBadge: String? = null,
-    isDownloaded: Boolean = false,
     onClick: () -> Unit,
     onMoreClick: () -> Unit,
     modifier: Modifier = Modifier,
+    sourceBadge: String? = null,
+    isDownloaded: Boolean = false,
 ) {
     Row(
         modifier = modifier
@@ -206,6 +208,7 @@ fun TrackRowItem(
  */
 @Composable
 fun MiniPlayerBar(
+    position: StateFlow<Long>,
     playbackState: PlaybackUiState,
     onExpand: () -> Unit,
     onTogglePlay: () -> Unit,
@@ -214,7 +217,8 @@ fun MiniPlayerBar(
     onOpenQueue: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val track = playbackState.currentTrack ?: return
+    val track = playbackState.currentTrack ?: playbackState.requestedTrack ?: return
+    val progressMs by position.collectAsStateWithLifecycle()
     var dragDelta by remember { mutableFloatStateOf(0f) }
 
     Surface(
@@ -265,7 +269,7 @@ fun MiniPlayerBar(
                     )
                 }
                 IconButton(onClick = onTogglePlay) {
-                    if (playbackState.isBuffering) {
+                    if (playbackState.isBuffering || playbackState.requestedTrack != null) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
@@ -285,7 +289,7 @@ fun MiniPlayerBar(
                 }
             }
             val progress = if (playbackState.durationMs > 0L) {
-                (playbackState.positionMs.toFloat() / playbackState.durationMs.toFloat()).coerceIn(0f, 1f)
+                (progressMs.toFloat() / playbackState.durationMs.toFloat()).coerceIn(0f, 1f)
             } else {
                 0f
             }
@@ -339,7 +343,7 @@ fun QueueBottomSheet(
                     .height(360.dp),
             ) {
                 items(playbackState.queue, key = { it.uid }) { track ->
-                    val isCurrent = track.uid == playbackState.currentTrack?.uid
+                    val isCurrent = track.uid == playbackState.playlist.current?.uid
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -389,6 +393,7 @@ fun TrackActionSheet(
     onPlayNext: () -> Unit,
     onToggleFavorite: () -> Unit,
     onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
     onDeleteDownload: () -> Unit,
     onAddToPlaylist: (Playlist) -> Unit,
     onFindAlternatives: () -> Unit,
@@ -447,10 +452,13 @@ fun TrackActionSheet(
                     onDismiss()
                 },
             )
-            if (downloadTask?.isDownloading == true) {
+            if (track.isLive) {
+                ListItem(headlineContent = { Text("直播不支持离线下载") })
+            } else if (downloadTask?.isDownloading == true) {
                 val pct = if (downloadTask.progress >= 0f) "${(downloadTask.progress * 100).toInt()}%" else "下载中..."
                 ListItem(
-                    headlineContent = { Text("正在离线下载 ($pct)") },
+                    headlineContent = { Text("正在离线下载 ($pct) · 点击取消") },
+                    modifier = Modifier.clickable { onCancelDownload(); onDismiss() },
                     leadingContent = {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                     },

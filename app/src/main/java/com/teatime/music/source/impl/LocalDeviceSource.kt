@@ -4,10 +4,10 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.teatime.music.domain.model.AudioStream
 import com.teatime.music.domain.model.Playlist
 import com.teatime.music.domain.model.Track
@@ -60,7 +60,7 @@ class LocalDeviceSource(
         val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
 
         val results = mutableListOf<Track>()
-        val albumArtBase = Uri.parse("content://media/external/audio/albumart")
+        val albumArtBase = "content://media/external/audio/albumart".toUri()
 
         runCatching {
             context.contentResolver.query(

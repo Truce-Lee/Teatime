@@ -21,25 +21,23 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.teatime.music.TeatimeApp
 import com.teatime.music.data.network.HttpClientProvider
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
+import com.teatime.music.domain.model.AudioStream
+import com.teatime.music.source.MusicSource
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * 动态请求头注册表：
- * 根据单曲 URL / MediaId 在播放时按需注入防盗链 Header（如 Referer / User-Agent / Cookie），
- * 避免不同音源的请求头互相污染。
- */
+/** ExoPlayer loads one item at a time. Never retain an unbounded history of URL credentials. */
 object StreamHeaderStore {
-    private val headersByUrl = ConcurrentHashMap<String, Map<String, String>>()
-
-    fun put(url: String, headers: Map<String, String>) {
-        if (headers.isNotEmpty()) {
-            headersByUrl[url] = headers
-        }
+    private data class Active(val stream: AudioStream, val source: MusicSource?, val live: Boolean)
+    @Volatile private var current: Active? = null
+    fun replace(stream: AudioStream, source: MusicSource?, live: Boolean) {
+        current = Active(stream, source, live)
     }
-
-    fun get(url: String): Map<String, String> = headersByUrl[url].orEmpty()
+    fun clear() { current = null }
+    fun isLive() = current?.live == true
+    fun get(url: String): Map<String, String> {
+        val item = current?.takeIf { it.stream.url == url } ?: return emptyMap()
+        return item.stream.headers + item.source?.authorizedHeaders(url).orEmpty()
+    }
 }
 
 @OptIn(UnstableApi::class)
@@ -224,21 +222,22 @@ class PlaybackService : MediaSessionService() {
             .build()
 
         val container = (application as TeatimeApp).container
-        val cacheLimitMb = runCatching {
-            runBlocking { container.appPreferences.preferences.first().streamCacheLimitMb }
-        }.getOrDefault(300)
+        val cacheLimitMb = container.cacheLimitMb
 
         // HTTP/HTTPS 走 CacheDataSource（边播边缓存 + 动态 Referer/UA），
         // file:///content:// 由外层 DefaultDataSource 直读，不重复占用流缓存空间
         val simpleCache = MediaCacheHolder.getCache(this, cacheLimitMb)
+        val upstream = DynamicHeaderDataSourceFactory()
         val cachedHttpFactory = CacheDataSource.Factory()
             .setCache(simpleCache)
-            .setUpstreamDataSourceFactory(DynamicHeaderDataSourceFactory())
+            .setUpstreamDataSourceFactory(upstream)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
         val combinedDataSourceFactory = DefaultDataSource.Factory(
             this,
-            cachedHttpFactory,
+            DataSource.Factory {
+                if (StreamHeaderStore.isLive()) upstream.createDataSource() else cachedHttpFactory.createDataSource()
+            },
         )
 
         val exoPlayer = ExoPlayer.Builder(this)
@@ -267,6 +266,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        StreamHeaderStore.clear()
         mediaSession?.run {
             player.release()
             release()

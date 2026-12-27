@@ -56,6 +56,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.teatime.music.attempt
 import com.teatime.music.domain.model.Track
 import com.teatime.music.source.SourceRegistry
 import com.teatime.music.ui.components.CoverArtwork
@@ -291,7 +292,7 @@ fun AddTracksToPlaylistSheet(
         searchJob?.cancel()
         searchJob = scope.launch {
             isSearching = true
-            val list = runCatching {
+            val list = attempt {
                 sourceRegistry.getSource(track.sourceId)?.getTrackChapters(track).orEmpty()
             }.getOrDefault(emptyList())
             if (list.isNotEmpty()) {
@@ -381,7 +382,7 @@ fun AddTracksToPlaylistSheet(
                         onClick = { selectedSourceId = null },
                         label = { Text("全部音源") },
                     )
-                    registeredSources.filter { it.enabled }.forEach { reg ->
+                    registeredSources.filter { it.enabled && it.source.supportsAudio }.forEach { reg ->
                         FilterChip(
                             selected = selectedSourceId == reg.source.id,
                             onClick = { selectedSourceId = reg.source.id },

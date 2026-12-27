@@ -6,11 +6,19 @@ import com.dokar.quickjs.binding.asyncFunction
 import com.dokar.quickjs.binding.define
 import com.dokar.quickjs.binding.function
 import com.dokar.quickjs.quickJs
+import com.teatime.music.attempt
 import com.teatime.music.data.network.HttpClientProvider
 import com.teatime.music.domain.model.AudioStream
 import com.teatime.music.domain.model.Playlist
 import com.teatime.music.domain.model.Track
 import com.teatime.music.source.MusicSource
+import com.teatime.music.source.lyrics.LyricCandidate
+import com.teatime.music.source.lyrics.LyricQuery
+import com.teatime.music.source.lyrics.LyricSource
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,17 +33,12 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import okhttp3.Cookie
-import okhttp3.CookieJar
-import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.jsoup.Jsoup
-import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 @Serializable
 data class JsHttpResponse(
@@ -71,79 +74,49 @@ data class JsPluginMeta(
  */
 class QuickJsMusicSource(
     val rule: SourceRule,
-    private val baseHttpClient: OkHttpClient = HttpClientProvider.client,
-    private val customHeadersProvider: () -> Map<String, String> = { emptyMap() },
+    baseHttpClient: OkHttpClient = HttpClientProvider.client,
+    grant: () -> CookieGrant? = { null },
 ) : MusicSource {
 
     override val id: String = rule.id
     override val displayName: String = rule.name
     override val description: String = "${rule.description} · JS v${rule.version}"
     override val supportsChapters: Boolean = rule.supportsChapters
+    override val supportsAudio = rule.supportsAudio
+    override val lyricSource: LyricSource? = if (!rule.supportsLyrics) null else object : LyricSource {
+        override val displayName = rule.name
+
+        override suspend fun searchLyrics(query: LyricQuery): List<LyricCandidate> {
+            val raw = invokePluginMethod("searchLyrics", HttpClientProvider.json.encodeToString(listOf(query)))
+            if (raw == "null") return emptyList()
+            val rows = HttpClientProvider.json.parseToJsonElement(raw) as? JsonArray ?: error("歌词候选格式错误")
+            return rows.take(50).mapNotNull {
+                runCatching { HttpClientProvider.json.decodeFromJsonElement(LyricCandidate.serializer(), it) }.getOrNull()
+            }
+        }
+
+        override suspend fun resolveLyrics(candidate: LyricCandidate): String? {
+            candidate.content?.let { return it }
+            val raw = invokePluginMethod("resolveLyrics", HttpClientProvider.json.encodeToString(listOf(candidate)))
+            if (raw == "__TEATIME_UNSUPPORTED__" || raw == "null") return null
+            return HttpClientProvider.json.decodeFromString<String>(raw)
+        }
+    }
 
     // 每个插件独立的内存 CookieJar 与轻量 KV 缓存（跨沙箱调用保持状态，同时调用结束即释放 JS 内存）
-    private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
+    private val cookies = PluginCookies(grant)
     private val memoryCache = ConcurrentHashMap<String, String>()
-    private val pluginClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .cookieJar(object : CookieJar {
-            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                val rootDomain = extractRootDomain(url.host)
-                val list = cookieStore.getOrPut(rootDomain) { mutableListOf() }
-                synchronized(list) {
-                    cookies.forEach { incoming ->
-                        list.removeAll { it.name == incoming.name }
-                        list.add(incoming)
-                    }
-                }
-            }
-
-            override fun loadForRequest(url: HttpUrl): List<Cookie> {
-                val rootDomain = extractRootDomain(url.host)
-                val list = cookieStore[rootDomain] ?: return emptyList()
-                return synchronized(list) { list.toList() }
-            }
-        })
+    private val pluginClient = baseHttpClient.newBuilder()
+        .callTimeout(15, TimeUnit.SECONDS)
+        .cookieJar(cookies)
         .build()
-
-    // QuickJS 单线程隔离锁，避免并发协程重入同一 JS VM
     private val evalMutex = Mutex()
 
-    private fun extractRootDomain(host: String): String {
-        val parts = host.split('.')
-        return if (parts.size >= 2) "${parts[parts.size - 2]}.${parts.last()}" else host
-    }
+    override fun authorizedHeaders(url: String) = cookies.authorizedHeaders(url)
 
-    private fun putCookie(domain: String, name: String, value: String) {
-        if (domain.isBlank() || name.isBlank()) return
-        val cleanDomain = extractRootDomain(domain.trimStart('.'))
-        val list = cookieStore.getOrPut(cleanDomain) { mutableListOf() }
-        val cookie = Cookie.Builder()
-            .domain(cleanDomain)
-            .path("/")
-            .name(name)
-            .value(value)
-            .build()
-        synchronized(list) {
-            list.removeAll { it.name == name }
-            list.add(cookie)
-        }
-    }
-
-    private fun applyUserCustomCookieIfPresent(targetHost: String) {
-        val rawCookie = customHeadersProvider()["Cookie"]?.trim().orEmpty()
-        if (rawCookie.isEmpty()) return
-        rawCookie.split(';').forEach { pair ->
-            val idx = pair.indexOf('=')
-            if (idx > 0) {
-                val k = pair.substring(0, idx).trim()
-                val v = pair.substring(idx + 1).trim()
-                if (k.isNotEmpty() && v.isNotEmpty()) {
-                    putCookie(targetHost, k, v)
-                }
-            }
-        }
+    fun clearSession() {
+        cookies.clear()
+        memoryCache.clear()
     }
 
     /**
@@ -153,6 +126,7 @@ class QuickJsMusicSource(
         evalMutex.withLock {
             withContext(Dispatchers.IO) {
                 quickJs {
+                    memoryLimit = 32L * 1024 * 1024
                     bindHostBridge()
                     // 初始化 module/exports 兼容层并加载插件源码
                     evaluate<Any?>(
@@ -183,19 +157,31 @@ class QuickJsMusicSource(
                             const args = JSON.parse(${HttpClientProvider.json.encodeToString(argsJson)});
                             const res = await fn.apply(plugin, args);
                             return res === undefined || res === null ? "null" : JSON.stringify(res);
-                        })();
+                        })().then(
+                            value => { globalThis.__teatimeResult = value; },
+                            error => { globalThis.__teatimeError = String(error); }
+                        );
+                        void 0;
                     """.trimIndent()
 
-                    evaluate<String>(callScript)
+                    // quickjs-kt drains pending jobs but does not unwrap the returned JS Promise.
+                    evaluate<Any?>(callScript)
+                    evaluate<String>("""
+                        if (globalThis.__teatimeError !== undefined) throw new Error(globalThis.__teatimeError);
+                        if (typeof globalThis.__teatimeResult !== 'string') throw new Error("插件未返回结果");
+                        globalThis.__teatimeResult;
+                    """.trimIndent())
                 }
             }
         }
 
     private fun QuickJs.bindHostBridge() {
+        val requests = AtomicInteger()
         define("teatime") {
             asyncFunction("httpGet") { args ->
                 val url = args.getOrNull(0)?.toString().orEmpty()
                 val headersRaw = args.getOrNull(1)?.toString()
+                check(requests.incrementAndGet() <= 24) { "插件请求次数超限" }
                 performHttp("GET", url, null, headersRaw)
             }
 
@@ -203,6 +189,7 @@ class QuickJsMusicSource(
                 val url = args.getOrNull(0)?.toString().orEmpty()
                 val body = args.getOrNull(1)?.toString().orEmpty()
                 val headersRaw = args.getOrNull(2)?.toString()
+                check(requests.incrementAndGet() <= 24) { "插件请求次数超限" }
                 performHttp("POST", url, body, headersRaw)
             }
 
@@ -230,12 +217,12 @@ class QuickJsMusicSource(
                 val domain = args.getOrNull(0)?.toString().orEmpty()
                 val name = args.getOrNull(1)?.toString().orEmpty()
                 val value = args.getOrNull(2)?.toString().orEmpty()
-                putCookie(domain, name, value)
+                cookies.put(domain, name, value)
                 "ok"
             }
 
             function("clearCookies") { _ ->
-                cookieStore.clear()
+                cookies.clear()
                 "ok"
             }
 
@@ -248,13 +235,17 @@ class QuickJsMusicSource(
                 val key = args.getOrNull(0)?.toString().orEmpty()
                 val value = args.getOrNull(1)?.toString().orEmpty()
                 if (key.isNotEmpty()) {
-                    if (value.isEmpty()) memoryCache.remove(key) else memoryCache[key] = value
+                    require(key.length <= 256 && value.length <= 16384) { "插件缓存条目过大" }
+                    if (value.isEmpty()) memoryCache.remove(key) else {
+                        check(memoryCache.size < 128 || memoryCache.containsKey(key)) { "插件缓存已满" }
+                        memoryCache[key] = value
+                    }
                 }
                 "ok"
             }
 
             function("getUserHeaders") { _ ->
-                HttpClientProvider.json.encodeToString(customHeadersProvider())
+                "{}" // User credentials are never exposed to JavaScript.
             }
 
             function("parseHtml") { args ->
@@ -289,17 +280,7 @@ class QuickJsMusicSource(
             emptyMap()
         }
 
-        val userHeaders = customHeadersProvider()
         val reqBuilder = Request.Builder().url(url)
-        val parsedUrl = reqBuilder.build().url
-        applyUserCustomCookieIfPresent(parsedUrl.host)
-
-        // 先注入用户自定义头（除 Cookie 外，Cookie 已合并进 CookieJar），再注入插件显式头
-        userHeaders.forEach { (k, v) ->
-            if (!k.equals("Cookie", ignoreCase = true) && v.isNotBlank()) {
-                reqBuilder.header(k, v)
-            }
-        }
         parsedHeaders.forEach { (k, v) ->
             if (v.isNotBlank()) reqBuilder.header(k, v)
         }
@@ -326,7 +307,7 @@ class QuickJsMusicSource(
             val payload = JsHttpResponse(
                 status = resp.code,
                 url = resp.request.url.toString(),
-                body = resp.body?.string().orEmpty(),
+                body = resp.body?.limitedText().orEmpty(),
                 headers = respHeaders,
             )
             HttpClientProvider.json.encodeToString(payload)
@@ -342,7 +323,7 @@ class QuickJsMusicSource(
         val args = HttpClientProvider.json.encodeToString(listOf(query, page.toString()))
         val raw = invokePluginMethod("searchTracks", args)
         if (raw == "__TEATIME_UNSUPPORTED__" || raw == "null") return emptyList()
-        return parseTrackList(raw)
+        return parseTrackList(raw, 100)
     }
 
     override suspend fun searchPlaylists(query: String, page: Int): List<Playlist> {
@@ -374,16 +355,20 @@ class QuickJsMusicSource(
         return parseTrackList(raw)
     }
 
+    private fun trackArguments(track: Track): String = HttpClientProvider.json.encodeToString(
+        listOf(track.copy(localFilePath = null, fileSizeBytes = 0))
+    )
+
     override suspend fun getTrackChapters(track: Track): List<Track> {
         if (!supportsChapters) return emptyList()
-        val args = "[${HttpClientProvider.json.encodeToString(track)}]"
+        val args = trackArguments(track)
         val raw = invokePluginMethod("getTrackChapters", args)
         if (raw == "__TEATIME_UNSUPPORTED__" || raw == "null") return emptyList()
         return parseTrackList(raw)
     }
 
     override suspend fun resolveStream(track: Track): AudioStream {
-        val args = "[${HttpClientProvider.json.encodeToString(track)}]"
+        val args = trackArguments(track)
         val raw = invokePluginMethod("resolveStream", args)
         if (raw == "__TEATIME_UNSUPPORTED__" || raw == "null") {
             error("插件 [$displayName] 未实现 resolveStream")
@@ -398,7 +383,7 @@ class QuickJsMusicSource(
             }
         }
         return AudioStream(
-            url = url,
+            url = url.toHttpUrl().toString(),
             headers = headers,
             mimeType = obj["mimeType"]?.jsonPrimitive?.contentOrNull,
             bitrateKbps = obj["bitrateKbps"]?.jsonPrimitive?.intOrNull,
@@ -407,15 +392,15 @@ class QuickJsMusicSource(
     }
 
     override suspend fun getLyric(track: Track): String? {
-        val args = "[${HttpClientProvider.json.encodeToString(track)}]"
-        val raw = runCatching { invokePluginMethod("getLyric", args) }.getOrNull() ?: return null
+        val args = trackArguments(track)
+        val raw = attempt { invokePluginMethod("getLyric", args) }.getOrNull() ?: return null
         if (raw == "__TEATIME_UNSUPPORTED__" || raw == "null") return null
         return runCatching { HttpClientProvider.json.decodeFromString<String>(raw) }.getOrNull()
     }
 
-    private fun parseTrackList(rawJson: String): List<Track> {
+    private fun parseTrackList(rawJson: String, limit: Int = 5000): List<Track> {
         val arr = HttpClientProvider.json.parseToJsonElement(rawJson) as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { elem ->
+        return arr.take(limit).mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
             val trackId = obj["trackId"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -444,7 +429,9 @@ class QuickJsMusicSource(
          * 静态加载一段 JS 脚本，读取其导出的插件元信息并转换为标准 SourceRule（type = "js"）。
          */
         suspend fun inspectScriptToRule(script: String): SourceRule = withContext(Dispatchers.IO) {
+            require(script.length <= 1024 * 1024) { "插件脚本过大" }
             val metaJson = quickJs {
+                memoryLimit = 16L * 1024 * 1024
                 evaluate<Any?>(
                     """
                     globalThis.module = { exports: {} };
@@ -465,7 +452,9 @@ class QuickJsMusicSource(
                             version: p.version ? String(p.version) : "1.0.0",
                             author: p.author ? String(p.author) : "Community",
                             description: p.description ? String(p.description) : "QuickJS 外部音源插件",
-                            supportsChapters: Boolean(p.supportsChapters)
+                            supportsChapters: Boolean(p.supportsChapters),
+                            supportsAudio: !p.capabilities || p.capabilities.audio !== false,
+                            supportsLyrics: !!(p.capabilities && p.capabilities.lyrics === true && typeof p.searchLyrics === "function")
                         });
                     })();
                     """.trimIndent()
@@ -480,6 +469,8 @@ class QuickJsMusicSource(
                 author = obj["author"]?.jsonPrimitive?.contentOrNull ?: "Community",
                 description = obj["description"]?.jsonPrimitive?.contentOrNull ?: "QuickJS 外部音源插件",
                 supportsChapters = obj["supportsChapters"]?.jsonPrimitive?.booleanOrNull ?: false,
+                supportsAudio = obj["supportsAudio"]!!.jsonPrimitive.booleanOrNull ?: true,
+                supportsLyrics = obj["supportsLyrics"]!!.jsonPrimitive.booleanOrNull ?: false,
                 script = script,
             )
         }
